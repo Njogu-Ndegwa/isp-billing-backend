@@ -1062,7 +1062,7 @@
       ],
       "fix": "Show the current invoice here (GET /api/subscription/current-invoice); it can be paid from the chat too. Go by the invoice, not by old prices quoted in chat.",
       "bitwave": "If the amount looks wrong, tell Bitwave support which invoice and what you expected. Bitwave support can check your tariff from our side.",
-      "not_this_if": null
+      "not_this_if": "They mean an installation charge they want to record for one of their own customers (the customer owes them for the installation). That is the customer's installation-charges ledger (GET/POST /api/customers/{customer_id}/installation-charges), open to every reseller, not a Bitwave invoice."
     },
     {
       "id": "sms-not-sending",
