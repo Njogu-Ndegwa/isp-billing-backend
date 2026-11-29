@@ -1,4 +1,4 @@
-# Installation charges: Techmid tracking-only phase
+# Installation charges: tracking-only ledger (all resellers)
 
 This ledger records installation debt and the owner's statements of external
 receipt. It does not collect or verify money, create withdrawable platform
@@ -8,10 +8,16 @@ existing debts are imported automatically. The customer card states:
 
 ## Access and accounting boundaries
 
-- The approved rollout is limited to verified reseller ID 597. Set
-  `TECHMID_INSTALLATION_CHARGES_ENABLED=false` to disable the API. A frontend
-  build with `NEXT_PUBLIC_TECHMID_INSTALLATION_CHARGES_ENABLED=false` also hides
+- Every reseller account can use it for its own customers (it started as a
+  canary for reseller 597, Techmid). A reseller asking about another
+  reseller's customer or charge gets 404. Platform admins get 404.
+- Kill switch: `INSTALLATION_CHARGES_ENABLED=false` disables the API for
+  everyone; the legacy `TECHMID_INSTALLATION_CHARGES_ENABLED=false` still does
+  too. A frontend build with `NEXT_PUBLIC_INSTALLATION_CHARGES_ENABLED=false`
+  (or the legacy `NEXT_PUBLIC_TECHMID_INSTALLATION_CHARGES_ENABLED=false`) hides
   the card. The API enforces authorization.
+- The Dashboard Assistant finds the routes through the catalog like any other
+  route; their docstrings are its description.
 - Only the actual owner can write. Staff, including account admins, cannot.
   Customer-view staff can read. Standard inactive-subscription restrictions
   apply to writes. Existing impersonation middleware still applies.
@@ -55,7 +61,7 @@ stored and constrained to KES.
 
 Review and test both repositories before publication. Deploy the backend first
 and verify that both tables exist and the scoped read endpoint responds for
-Techmid. Deploy the frontend after the API check. Verify the card with the
+a reseller. Deploy the frontend after the API check. Verify the card with the
 account owner. Automated deployment verification uses only read operations in
 production, with ledger mutation and reversal exercised in isolated tests.
 

@@ -5,7 +5,11 @@ from dotenv import load_dotenv
 load_dotenv()  # Optional if you use a .env file
 
 class Settings(BaseSettings):
-    # Approved tracking-only canary. No service/payment behavior depends on this.
+    # Kill switch for the installation-charges ledger (tracking only; no
+    # service/payment behaviour depends on it). Open to every reseller.
+    INSTALLATION_CHARGES_ENABLED: bool = True
+    # Legacy name from the single-account canary. Still honoured: setting
+    # either one to false turns the ledger off.
     TECHMID_INSTALLATION_CHARGES_ENABLED: bool = True
     # A restored migration/DR stack must be safe to start alongside production.
     # Shadow mode makes application DB connections read-only, skips startup

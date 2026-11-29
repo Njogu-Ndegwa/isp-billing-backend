@@ -12,7 +12,7 @@ from app.api.auth_routes import login_token_claims
 from app.api import customer_charge_routes as routes, customer_routes
 from app.config import settings
 from app.db.models import (Customer, CustomerCharge, CustomerChargeEvent, CustomerPayment,
-                           CustomerStatus, ConnectionType, ResellerStaff, SubscriptionStatus,
+                           CustomerStatus, ConnectionType, ResellerStaff, UserRole, SubscriptionStatus,
                            Payment, MpesaTransaction, ResellerTransactionCharge, B2BTransaction,
                            ProvisioningAttempt, ProvisioningLog, SmsMessage, CustomerUsagePeriod)
 from app.services import staff_access
@@ -33,6 +33,7 @@ def headers(owner, staff=None):
 @pytest_asyncio.fixture
 async def client(engine, monkeypatch):
     import main
+    monkeypatch.setattr(settings, "INSTALLATION_CHARGES_ENABLED", True)
     monkeypatch.setattr(settings, "TECHMID_INSTALLATION_CHARGES_ENABLED", True)
     staff_access.reset_cache()
     async def no_sms(*args, **kwargs):
@@ -156,9 +157,63 @@ async def test_feature_gate_and_tenant_isolation(client, db, monkeypatch):
     assert (await add(client, path, headers(other))).status_code == 404
     assert (await client.get(foreign, headers=headers(owner))).status_code == 404
     assert (await add(client, foreign, headers(owner))).status_code == 404
-    monkeypatch.setattr(settings, "TECHMID_INSTALLATION_CHARGES_ENABLED", False)
-    assert (await client.get(path, headers=headers(owner))).status_code == 404
-    assert (await add(client, path, headers(owner))).status_code == 404
+    # Either kill switch (the generic name or the legacy Techmid one) turns it off for everyone.
+    for flag in ("INSTALLATION_CHARGES_ENABLED", "TECHMID_INSTALLATION_CHARGES_ENABLED"):
+        monkeypatch.setattr(settings, flag, False)
+        assert (await client.get(path, headers=headers(owner))).status_code == 404
+        assert (await add(client, path, headers(owner))).status_code == 404
+        assert (await client.get(foreign, headers=headers(other))).status_code == 404
+        monkeypatch.setattr(settings, flag, True)
+    assert (await client.get(path, headers=headers(owner))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_any_reseller_uses_ledger_for_own_customers_only(client, db):
+    """Not just the canary account: a second reseller records, settles and lists its own
+    customer's charges, and gets 404 on another reseller's customer and charge."""
+    first, first_customer, first_path = await setup(db)
+    first_charge = (await add(client, first_path, headers(first))).json()
+    second = await make_reseller(db)
+    assert second.id != routes.TECHMID_OWNER_ID
+    plan = await make_plan(db, second, connection_type=ConnectionType.STATIC_IP)
+    customer = await make_customer(db, second, plan)
+    path = f"/api/customers/{customer.id}/installation-charges"
+    auth = headers(second)
+
+    created = await add(client, path, auth, amount=250000)
+    assert created.status_code == 201, created.text
+    charge = created.json()
+    assert charge["customer_id"] == customer.id and charge["original_minor"] == 250000
+    assert (await settle(client, path, auth, charge["id"], 50000)).status_code == 201
+    listed = await client.get(path, headers=auth)
+    assert listed.status_code == 200
+    body = listed.json()
+    assert body["can_create"] is True
+    assert [c["id"] for c in body["charges"]] == [charge["id"]]
+    assert body["charges"][0]["outstanding_minor"] == 200000
+    rows = (await db.execute(select(CustomerCharge).where(CustomerCharge.id == charge["id"]))).scalar_one()
+    assert rows.owner_id == second.id
+
+    # Another reseller's customer: 404 for every route, nothing written.
+    assert (await client.get(first_path, headers=auth)).status_code == 404
+    assert (await add(client, first_path, auth)).status_code == 404
+    assert (await settle(client, first_path, auth, first_charge["id"], 1)).status_code == 404
+    assert (await reverse(client, first_path, auth, first_charge["id"],
+                          first_charge["events"][0]["id"])).status_code == 404
+    # Own customer path but the other reseller's charge id: still 404.
+    assert (await settle(client, path, auth, first_charge["id"], 1)).status_code == 404
+    # And the first reseller cannot see the second's ledger.
+    assert (await client.get(path, headers=headers(first))).status_code == 404
+    first_rows = (await client.get(first_path, headers=headers(first))).json()["charges"]
+    assert [c["id"] for c in first_rows] == [first_charge["id"]]
+    assert first_rows[0]["outstanding_minor"] == first_charge["outstanding_minor"]
+
+
+@pytest.mark.asyncio
+async def test_non_reseller_roles_still_refused(client, db):
+    _, _, path = await setup(db)
+    admin = await make_reseller(db, role=UserRole.ADMIN)
+    assert (await client.get(path, headers=headers(admin))).status_code == 404
 
 
 @pytest.mark.asyncio
