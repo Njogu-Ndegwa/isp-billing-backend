@@ -479,7 +479,8 @@ FORM_FIELD_LIMIT = 20  # a schema may allow more with "x-form-limit" (an ad has 
 # nor are the flags only "Do it anyway" sets, apply (the preview comes first) or a request's
 # idempotency key (made by the server for each proposal).
 _FORM_HIDDEN = frozenset({"confirm", "confirmed", "dry_run", "dryrun", "preview", "apply",
-                          "force", "force_rotate", "allow_duplicate", "idempotency_key"})
+                          "force", "force_rotate", "allow_duplicate", "ignore_router_record",
+                          "idempotency_key"})
 _FORM_KINDS = {"integer": "integer", "number": "number", "boolean": "boolean"}
 
 # -- picking one of the person's own records ------------------------------------
