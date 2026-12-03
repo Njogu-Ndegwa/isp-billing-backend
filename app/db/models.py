@@ -277,6 +277,10 @@ class Customer(Base):
     paused_at = Column(DateTime, nullable=True)
     paused_remaining_seconds = Column(Integer, nullable=True)
     pause_resume_at = Column(DateTime, nullable=True)
+    # Online-time plans (app/services/online_time_credit.py): seconds added to
+    # `expiry` while the device was away, so only time on the network counts.
+    # Reset to 0 by every payment; capped per purchase.
+    online_time_credit_seconds = Column(Integer, nullable=False, default=0, server_default="0")
     # PPPoE device lock (app/services/pppoe_device_lock.py): when on, the PPP
     # secret carries caller-id=<pppoe_bound_mac> so the login only works from
     # the customer's own CPE. The MAC is learned from the first session that
@@ -2451,6 +2455,9 @@ class PortalSettings(Base):
     show_ratings = Column(Boolean, nullable=False, default=True, server_default="true")
     show_reconnect_button = Column(Boolean, nullable=False, default=True, server_default="true")
     show_social_links = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Hotspot plans count only the time the customer's device is on the network
+    # (app/services/online_time_credit.py). Off = plans run on clock time.
+    count_online_time_only = Column(Boolean, nullable=False, default=False, server_default="false")
 
     # ── Social / community links ──────────────────────────────────────────────
     facebook_url = Column(String(500), nullable=True)
