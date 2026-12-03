@@ -1256,6 +1256,60 @@ async def _owner_from_access_code_or_401(
     return owner, resolved
 
 
+PAID_PLAN_ONE_DEVICE = (
+    "Your plan covers 1 device. Choose a plan below to pay for this device."
+)
+
+
+async def _pair_device_onto_paid_plan(
+    db: AsyncSession,
+    *,
+    code: str,
+    router_id: int,
+    normalized_mac: str,
+    device_type: DeviceType,
+    device_name: Optional[str],
+) -> Optional[dict]:
+    """Put a browserless device on a plan the customer already paid for.
+
+    Returns ``None`` when ``code`` is not the code of an existing purchase
+    (an unused voucher, a one-time share code, or nothing at all), so the
+    caller carries on with its normal voucher redemption.
+    """
+    resolved = await resolve_access_code(db, code=code, router_id=router_id)
+    if (
+        not resolved
+        or resolved.error
+        or not resolved.owner_customer_id
+        or resolved.kind in (ACCESS_CODE_FRESH_VOUCHER, ACCESS_CODE_ONE_TIME_SHARE)
+    ):
+        return None
+    owner = await load_access_code_owner(
+        db, owner_customer_id=resolved.owner_customer_id, router_id=router_id,
+    )
+    if normalize_mac_address(owner.mac_address or "") == normalized_mac:
+        raise HTTPException(status_code=400, detail="This device already has this plan")
+    try:
+        result = await _share_subscription_for_owner(
+            db,
+            owner=owner,
+            router_id=router_id,
+            normalized_mac=normalized_mac,
+            device_type=device_type,
+            device_name=device_name,
+            device_owner_phone=None,
+            device_owner_name=None,
+        )
+    except HTTPException as exc:
+        await db.rollback()
+        if exc.detail == SHARING_NOT_ALLOWED:
+            raise HTTPException(status_code=403, detail=PAID_PLAN_ONE_DEVICE)
+        raise
+    result.setdefault("plan_name", owner.plan.name if owner.plan else None)
+    result["shared_from_paid_plan"] = True
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -1766,6 +1820,20 @@ async def pair_device_with_voucher(
         if not candidates:
             raise HTTPException(status_code=400, detail="Voucher code is required")
         check_code_attempts(request.router_id, normalized_mac)
+
+        # A customer who already paid on their phone types the code of that
+        # purchase (access code, the voucher they used, or the M-Pesa receipt)
+        # to put the TV on the same plan instead of paying again.
+        shared = await _pair_device_onto_paid_plan(
+            db,
+            code=request.voucher_code,
+            router_id=request.router_id,
+            normalized_mac=normalized_mac,
+            device_type=device_type,
+            device_name=request.device_name,
+        )
+        if shared is not None:
+            return shared
         result = await db.execute(
             select(Voucher).options(selectinload(Voucher.plan)).where(Voucher.code.in_(candidates))
         )

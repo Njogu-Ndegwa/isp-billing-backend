@@ -15,6 +15,7 @@ from app.api.access_code_routes import (
 )
 from app.db.models import (
     Customer,
+    CustomerPayment,
     CustomerStatus,
     DevicePairing,
     DeviceType,
@@ -662,3 +663,116 @@ async def test_legacy_voucher_redeem_still_works(db, stub_provisioning):
     )
     await stub_provisioning.drain()
     assert result["success"] is True
+
+
+# ---------------------------------------------------------------------------
+# "Connect a TV / Device": the code of a purchase already made on the phone
+# puts the TV on that same plan instead of asking for a new payment.
+# ---------------------------------------------------------------------------
+
+TV_MAC = "AA:BB:CC:00:00:7A"
+
+
+async def _pair_tv(db, router, code, mac=TV_MAC):
+    return await device_pairing.pair_device_with_voucher(
+        device_pairing.DevicePairVoucherRequest(
+            device_mac=mac, voucher_code=code, router_id=router.id, device_name="Sitting room TV"
+        ),
+        db,
+    )
+
+
+async def test_tv_joins_the_plan_paid_with_a_voucher_on_the_phone(db, stub_provisioning):
+    reseller, plan, router = await _setup(db, max_shared_users=2)
+    voucher = await _voucher(db, reseller, plan, router)
+    await _redeem(db, router, "48392910", OWNER_MAC)
+    await stub_provisioning.drain()
+    await db.refresh(voucher)
+    owner = await db.get(Customer, voucher.redeemed_by)
+    payments_before = (await db.execute(
+        select(CustomerPayment).where(CustomerPayment.reseller_id == reseller.id)
+    )).scalars().all()
+
+    result = await _pair_tv(db, router, "4839-2910")
+    await stub_provisioning.drain()
+
+    assert result["success"] is True
+    assert result["shared_from_paid_plan"] is True
+    assert result["owner_customer_id"] == owner.id
+    assert result["plan_name"] == plan.name
+    tv = (await db.execute(select(Customer).where(Customer.mac_address == TV_MAC))).scalar_one()
+    await db.refresh(owner)
+    assert tv.subscription_owner_id == owner.id
+    assert tv.expiry == owner.expiry
+    payments_after = (await db.execute(
+        select(CustomerPayment).where(CustomerPayment.reseller_id == reseller.id)
+    )).scalars().all()
+    assert len(payments_after) == len(payments_before)  # no second charge
+
+
+async def test_tv_joins_the_plan_with_the_mpesa_receipt(db, stub_provisioning):
+    reseller, plan, router = await _setup(db, max_shared_users=2)
+    owner = await _active_owner(db, reseller, plan, router)
+    db.add(MpesaTransaction(
+        checkout_request_id="ws_CO_tv",
+        phone_number=owner.phone,
+        amount=plan.price,
+        reference="ref",
+        customer_id=owner.id,
+        status=MpesaTransactionStatus.completed,
+        mpesa_receipt_number="SIG7X2TVTV",
+    ))
+    await db.commit()
+
+    result = await _pair_tv(db, router, "SIG7X2TVTV")
+    await stub_provisioning.drain()
+    assert result["owner_customer_id"] == owner.id
+    tv = (await db.execute(select(Customer).where(Customer.mac_address == TV_MAC))).scalar_one()
+    assert tv.subscription_owner_id == owner.id
+
+
+async def test_tv_on_a_one_device_plan_is_told_to_pay(db, stub_provisioning):
+    reseller, plan, router = await _setup(db, max_shared_users=1)
+    owner = await _active_owner(db, reseller, plan, router)
+    db.add(MpesaTransaction(
+        checkout_request_id="ws_CO_one",
+        phone_number=owner.phone,
+        amount=plan.price,
+        reference="ref",
+        customer_id=owner.id,
+        status=MpesaTransactionStatus.completed,
+        mpesa_receipt_number="SIG7X2ONE1",
+    ))
+    await db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        await _pair_tv(db, router, "SIG7X2ONE1")
+    assert exc.value.status_code == 403
+    assert exc.value.detail == device_pairing.PAID_PLAN_ONE_DEVICE
+    tv = (await db.execute(select(Customer).where(Customer.mac_address == TV_MAC))).scalar_one_or_none()
+    assert tv is None
+
+
+async def test_tv_refused_when_the_plan_has_no_free_slot(db, stub_provisioning):
+    reseller, plan, router = await _setup(db, max_shared_users=2)
+    voucher = await _voucher(db, reseller, plan, router)
+    await _redeem(db, router, "48392910", OWNER_MAC)
+    await _redeem(db, router, "48392910", PHONE_2)
+    await stub_provisioning.drain()
+
+    with pytest.raises(HTTPException) as exc:
+        await _pair_tv(db, router, "48392910")
+    assert exc.value.status_code == 409
+
+
+async def test_tv_with_a_fresh_voucher_still_gets_its_own_plan(db, stub_provisioning):
+    reseller, plan, router = await _setup(db, max_shared_users=2)
+    voucher = await _voucher(db, reseller, plan, router, code="55554444")
+
+    result = await _pair_tv(db, router, "55554444")
+    await stub_provisioning.drain()
+    assert "shared_from_paid_plan" not in result
+    await db.refresh(voucher)
+    assert voucher.status == VoucherStatus.REDEEMED
+    tv = (await db.execute(select(Customer).where(Customer.mac_address == TV_MAC))).scalar_one()
+    assert tv.subscription_owner_id is None
