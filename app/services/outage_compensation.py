@@ -144,8 +144,9 @@ def _local(dt: datetime, zone: Optional[str]) -> str:
 
 async def _recorded_outages(
     db: AsyncSession, routers: Sequence[Router], outage_start: datetime, outage_end: datetime, now: datetime
-) -> dict[int, list[tuple[datetime, datetime]]]:
-    """Each router's own recorded outages near the window (naive UTC), as its uptime shows them.
+) -> dict[int, list[tuple[datetime, datetime, bool]]]:
+    """Each router's own recorded outages near the window (naive UTC, and whether the start
+    is known: a router already down at the first check looked at went down before it).
 
     Only routers with checks from before the window are judged: with no record of the
     router being up before it, nothing says the window is wrong."""
@@ -169,11 +170,13 @@ async def _recorded_outages(
         if not checks or checks[0]["checked_at"] > outage_start:
             continue
         spans = []
+        # down already at the first check looked at: when it really went down is before the record
+        down_at_first = not checks[0]["is_online"]
         for o in uptime_outages(checks, now=now)["outages"]:
             start = datetime.fromisoformat(o["started_at"]).replace(tzinfo=None)
             end = datetime.fromisoformat(o["ended_at"]).replace(tzinfo=None) if o.get("ended_at") else now
             if end >= outage_start - WINDOW_SLACK and start <= outage_end + WINDOW_SLACK:
-                spans.append((start, end))
+                spans.append((start, end, not (down_at_first and start <= checks[0]["checked_at"])))
         out[router_id] = spans
     return out
 
@@ -196,11 +199,14 @@ async def _window_check(
     zone = reseller_market(user).timezone if user is not None else None
     names = {r.id: r.name for r in routers}
     listed = [
-        {"router_id": rid, "router": names.get(rid), "down_from": _local(a, zone), "back_at": _local(b, zone),
-         "down_from_utc": a.isoformat() + "Z", "back_at_utc": b.isoformat() + "Z"}
-        for rid, spans in recorded.items() for a, b in spans
+        {"router_id": rid, "router": names.get(rid),
+         "down_from": _local(a, zone) if known else "before " + _local(a, zone),
+         "back_at": _local(b, zone) if b < now else "still down",
+         "down_from_utc": a.isoformat() + "Z", "down_from_known": known,
+         "back_at_utc": b.isoformat() + "Z" if b < now else None}
+        for rid, spans in recorded.items() for a, b, known in spans
     ]
-    spans = [s for v in recorded.values() for s in v]
+    spans = [(a, b) for v in recorded.values() for a, b, _known in v]
     if not spans:
         # every judged router was recorded up through the whole window
         if len(recorded) == len(routers):
