@@ -205,6 +205,8 @@ async def record_customer_payment(
     # time or reseller grace, so grace keeps the billing date); otherwise
     # start from now.
     customer.expiry = renewal_expiry(customer, now, time_delta)
+    # Online-time plans: the per-purchase credit cap starts over.
+    customer.online_time_credit_seconds = 0
     
     customer.status = CustomerStatus.ACTIVE
 

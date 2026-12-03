@@ -135,6 +135,7 @@ class PortalSettingsUpdate(BaseModel):
     plans_section_title: Optional[str] = None
     featured_plan_ids: Optional[str] = Field(None, description="Plans highlighted at the top of the login page (comma-separated ids). To keep a plan off the page, hide the plan instead.")
     show_plan_speed: Optional[bool] = None
+    count_online_time_only: Optional[bool] = Field(None, description="Hotspot plans count only the time the customer's device is on the network. Off = clock time.")
     plan_sort_order: Optional[str] = None
 
     @field_validator("color_theme")
@@ -215,6 +216,7 @@ def _settings_to_dict(s: PortalSettings) -> dict:
         "plans_section_title": s.plans_section_title,
         "featured_plan_ids": s.featured_plan_ids,
         "show_plan_speed": s.show_plan_speed,
+        "count_online_time_only": bool(s.count_online_time_only),
         "plan_sort_order": s.plan_sort_order or DEFAULT_PLAN_SORT_ORDER,
         # Timestamps
         "created_at": s.created_at.isoformat() if s.created_at else None,
@@ -285,6 +287,7 @@ async def update_portal_settings(
         "instagram_url", "show_announcement", "announcement_type",
         "announcement_text", "portal_language", "plans_section_title",
         "featured_plan_ids", "show_plan_speed", "plan_sort_order",
+        "count_online_time_only",
     ]
 
     changed = []
@@ -298,7 +301,7 @@ async def update_portal_settings(
     bool_fields = [
         "show_ads", "show_welcome_banner", "show_ratings",
         "show_reconnect_button", "show_social_links", "show_announcement",
-        "show_plan_speed",
+        "show_plan_speed", "count_online_time_only",
     ]
     for field in bool_fields:
         raw = request.model_fields_set  # fields that were explicitly provided
@@ -431,6 +434,7 @@ def _build_public_response(settings: Optional[PortalSettings], reseller: Optiona
             "featured_plan_ids": None,
             "show_plan_speed": True,
             "plan_sort_order": DEFAULT_PLAN_SORT_ORDER,
+            "count_online_time_only": False,
         }
 
     return {
@@ -459,4 +463,5 @@ def _build_public_response(settings: Optional[PortalSettings], reseller: Optiona
         "featured_plan_ids": settings.featured_plan_ids,
         "show_plan_speed": settings.show_plan_speed,
         "plan_sort_order": settings.plan_sort_order or DEFAULT_PLAN_SORT_ORDER,
+        "count_online_time_only": bool(settings.count_online_time_only),
     }

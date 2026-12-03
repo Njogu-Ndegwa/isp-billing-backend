@@ -2101,6 +2101,11 @@ async def run_portal_settings_migrations():
             EXCEPTION WHEN duplicate_column THEN NULL;
             END $$
         """))
+        # Online-time hotspot plans: off for every existing reseller.
+        await conn.execute(sa_text(
+            "ALTER TABLE portal_settings "
+            "ADD COLUMN IF NOT EXISTS count_online_time_only BOOLEAN NOT NULL DEFAULT FALSE"
+        ))
         # Portal package ordering. Existing rows keep the legacy merchandised
         # order ('default') so no reseller's portal re-orders itself on deploy.
         await conn.execute(sa_text("""
@@ -3097,7 +3102,8 @@ async def run_customer_pause_migrations():
                     ALTER TABLE customers
                     ADD COLUMN IF NOT EXISTS paused_at TIMESTAMP NULL,
                     ADD COLUMN IF NOT EXISTS paused_remaining_seconds INTEGER NULL,
-                    ADD COLUMN IF NOT EXISTS pause_resume_at TIMESTAMP NULL
+                    ADD COLUMN IF NOT EXISTS pause_resume_at TIMESTAMP NULL,
+                    ADD COLUMN IF NOT EXISTS online_time_credit_seconds INTEGER NOT NULL DEFAULT 0
                 """))
             return
         except Exception as exc:  # lock_timeout under a busy table: try again
@@ -4414,6 +4420,20 @@ async def startup_event():
         trigger=IntervalTrigger(minutes=15),
         id='expiry_tag_reconcile',
         name='Move early router expiry deadlines to the paid expiry',
+        replace_existing=True,
+        max_instances=1
+    )
+    # Online-time hotspot plans (reseller opt-in, portal_settings
+    # .count_online_time_only): time away from the network moves expiry later.
+    from app.services.online_time_credit import (
+        INTERVAL_SECONDS as ONLINE_TIME_INTERVAL_SECONDS,
+        online_time_credit_background,
+    )
+    scheduler.add_job(
+        online_time_credit_background,
+        trigger=IntervalTrigger(seconds=ONLINE_TIME_INTERVAL_SECONDS),
+        id='online_time_credit',
+        name='Credit away time on online-time hotspot plans',
         replace_existing=True,
         max_instances=1
     )
