@@ -117,3 +117,22 @@ async def test_the_api_refuses_it_with_400_not_409(db, monkeypatch):
     with pytest.raises(HTTPException) as err:
         await routes.apply_outage(request, db=db, token="t")
     assert err.value.status_code == 400 and "recorded times" in err.value.detail
+
+
+async def test_a_router_down_before_the_record_says_so(db):
+    """Down at every check looked at (24 h back): the start is not known, so it is not stated as fact."""
+    reseller = await make_reseller(db)
+    plan = await make_plan(db, reseller)
+    router = await make_router(db, reseller)
+    now = datetime.utcnow()
+    t = now - timedelta(hours=30)
+    while t < now:
+        db.add(RouterAvailabilityCheck(router_id=router.id, checked_at=t, source="health_check", is_online=False))
+        t += timedelta(minutes=5)
+    await db.commit()
+    preview = await preview_outage_compensation(db, reseller_id=reseller.id, outage_start=now - timedelta(hours=5),
+                                                outage_end=now - timedelta(hours=1), router_ids=[router.id])
+    assert preview["window_warning"] is None
+    [rec] = preview["recorded_outages"]
+    assert rec["down_from"].startswith("before ") and rec["down_from_known"] is False
+    assert rec["back_at"] == "still down" and rec["back_at_utc"] is None
