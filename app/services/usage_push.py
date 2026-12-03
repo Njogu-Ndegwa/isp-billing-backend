@@ -296,7 +296,27 @@ async def _latest_period_is_closed(db, customer_id: int) -> bool:
     A fresh customer with no periods at all is fine — the first report opens one.
     What must not happen is a late report clearing ``closed_at`` on a period that
     is already settled.
+
+    An OPEN period always wins: samples land in it (``get_open_period``), so a
+    closed period with a LATER ``period_start`` must not shadow it. That happens
+    when an activation is backdated (a migrated "paid until" customer: window =
+    expiry - plan duration, which can start before a short plan they bought
+    earlier) — every report was rejected as ``period_closed`` and the
+    customer's usage froze at zero (5 customers, Nov 2026).
     """
+    has_open = (
+        await db.execute(
+            select(CustomerUsagePeriod.id)
+            .where(
+                CustomerUsagePeriod.customer_id == customer_id,
+                CustomerUsagePeriod.closed_at.is_(None),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if has_open is not None:
+        return False
+
     latest = (
         await db.execute(
             select(CustomerUsagePeriod.closed_at)
