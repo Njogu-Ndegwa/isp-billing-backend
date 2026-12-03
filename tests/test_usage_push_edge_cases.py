@@ -294,3 +294,50 @@ async def test_customer_without_a_plan_is_rejected_visibly(db, session_factory):
 
     assert result.accepted == 0
     assert result.rejected == 1
+
+
+@pytest.mark.asyncio
+async def test_backdated_open_period_is_not_shadowed_by_a_later_closed_one(db, session_factory):
+    """Production, Nov 2026: a migrated "paid until" activation opened a period
+    whose start (expiry - plan duration) was EARLIER than a short plan the
+    customer had already used and closed. The closed-period guard looked only at
+    the newest ``period_start``, saw it closed, and rejected every report as
+    ``period_closed`` — usage froze at zero for 5 live customers for a month.
+    An open period must always take the report.
+    """
+    _, router, plan, customer = await _setup(db, mac="AA:BB:CC:EE:00:09")
+    now = datetime.utcnow()
+
+    async with session_factory() as s:
+        # the earlier short plan: newest start, already closed
+        s.add(CustomerUsagePeriod(
+            customer_id=customer.id, period_start=now - timedelta(days=3),
+            period_end=now - timedelta(days=2), closed_at=now - timedelta(days=2),
+            upload_bytes=0, download_bytes=0, total_bytes=0,
+            created_at=now - timedelta(days=3), updated_at=now - timedelta(days=2),
+        ))
+        # the backdated activation: older start, still open
+        s.add(CustomerUsagePeriod(
+            customer_id=customer.id, period_start=now - timedelta(days=10),
+            period_end=now + timedelta(days=20), closed_at=None,
+            upload_bytes=0, download_bytes=0, total_bytes=0,
+            created_at=now - timedelta(days=2), updated_at=now - timedelta(days=2),
+        ))
+        await s.commit()
+
+    result = await usage_push.ingest_usage_reports(
+        router.id,
+        [UsageReport(queue_key="AA:BB:CC:EE:00:09", upload_bytes=MB,
+                     download_bytes=4 * MB, final=True)],
+        session_factory=session_factory,
+    )
+
+    assert result.accepted == 1, result.errors
+    async with session_factory() as s:
+        open_p = (await s.execute(
+            select(CustomerUsagePeriod).where(
+                CustomerUsagePeriod.customer_id == customer.id,
+                CustomerUsagePeriod.closed_at.is_(None),
+            )
+        )).scalars().one()
+    assert open_p.total_bytes == 5 * MB
