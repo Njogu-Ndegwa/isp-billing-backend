@@ -43,6 +43,8 @@ from app.db.models import (
     OutageCompensation,
     OutageCompensationItem,
     Router,
+    RouterAvailabilityCheck,
+    User,
 )
 
 import logging
@@ -56,6 +58,10 @@ class OutageCompensationError(ValueError):
 
 class OutageOverlapError(OutageCompensationError):
     """A previous run already covers (part of) this window — needs explicit override."""
+
+
+class OutageWindowMismatch(OutageCompensationError):
+    """The window does not match the router's own recorded outage — needs explicit override."""
 
 
 # Two concurrent apply requests for one reseller must not both pass the
@@ -114,6 +120,107 @@ async def _resolve_routers(
     if not routers:
         raise OutageCompensationError("No routers to compensate")
     return routers
+
+
+# How far a window may run past the router's own recorded outage before it is
+# refused. On 2026-11-25 the assistant credited Dreamplug #2's 08:55 EAT outage
+# from 05:55 EAT (a UTC clock time labelled +03:00): four customers got three
+# hours they never lost, and the next run overlapped it.
+WINDOW_SLACK = timedelta(minutes=30)
+
+
+def _local(dt: datetime, zone: Optional[str]) -> str:
+    """A naive-UTC moment on the reseller's own clock, "Wed 25 Nov 08:55 EAT"."""
+    aware = dt.replace(tzinfo=timezone.utc)
+    if zone:
+        try:
+            from zoneinfo import ZoneInfo
+            local = aware.astimezone(ZoneInfo(zone))
+            return local.strftime("%a %d %b %H:%M ") + (local.tzname() or zone)
+        except Exception:  # noqa: BLE001 - an unknown zone falls back to UTC
+            pass
+    return aware.strftime("%a %d %b %H:%M UTC")
+
+
+async def _recorded_outages(
+    db: AsyncSession, routers: Sequence[Router], outage_start: datetime, outage_end: datetime, now: datetime
+) -> dict[int, list[tuple[datetime, datetime]]]:
+    """Each router's own recorded outages near the window (naive UTC), as its uptime shows them.
+
+    Only routers with checks from before the window are judged: with no record of the
+    router being up before it, nothing says the window is wrong."""
+    from app.services.router_availability import uptime_outages
+
+    since = outage_start - timedelta(hours=24)
+    rows = (await db.execute(
+        select(RouterAvailabilityCheck.router_id, RouterAvailabilityCheck.checked_at,
+               RouterAvailabilityCheck.is_online, RouterAvailabilityCheck.source)
+        .where(RouterAvailabilityCheck.router_id.in_([r.id for r in routers]),
+               RouterAvailabilityCheck.checked_at >= since,
+               RouterAvailabilityCheck.checked_at <= outage_end + timedelta(hours=6))
+        .order_by(RouterAvailabilityCheck.checked_at, RouterAvailabilityCheck.id)
+    )).all()
+    by_router: dict[int, list[dict]] = {}
+    for r in rows:
+        by_router.setdefault(r.router_id, []).append(
+            {"checked_at": r.checked_at, "is_online": r.is_online, "source": r.source})
+    out: dict[int, list[tuple[datetime, datetime]]] = {}
+    for router_id, checks in by_router.items():
+        if not checks or checks[0]["checked_at"] > outage_start:
+            continue
+        spans = []
+        for o in uptime_outages(checks, now=now)["outages"]:
+            start = datetime.fromisoformat(o["started_at"]).replace(tzinfo=None)
+            end = datetime.fromisoformat(o["ended_at"]).replace(tzinfo=None) if o.get("ended_at") else now
+            if end >= outage_start - WINDOW_SLACK and start <= outage_end + WINDOW_SLACK:
+                spans.append((start, end))
+        out[router_id] = spans
+    return out
+
+
+async def _window_check(
+    db: AsyncSession, reseller_id: int, routers: Sequence[Router], explicit: bool,
+    outage_start: datetime, outage_end: datetime, now: datetime,
+) -> tuple[Optional[str], list[dict]]:
+    """Compare the window with the named routers' own recorded outages.
+
+    Returns (warning or None, the recorded outages in the reseller's local time). Only for
+    an outage on named routers: "all my routers" is a town-wide event, not one router's."""
+    if not explicit:
+        return None, []
+    recorded = await _recorded_outages(db, routers, outage_start, outage_end, now)
+    if not recorded:
+        return None, []
+    user = await db.get(User, reseller_id)
+    from app.services.markets import reseller_market
+    zone = reseller_market(user).timezone if user is not None else None
+    names = {r.id: r.name for r in routers}
+    listed = [
+        {"router_id": rid, "router": names.get(rid), "down_from": _local(a, zone), "back_at": _local(b, zone),
+         "down_from_utc": a.isoformat() + "Z", "back_at_utc": b.isoformat() + "Z"}
+        for rid, spans in recorded.items() for a, b in spans
+    ]
+    spans = [s for v in recorded.values() for s in v]
+    if not spans:
+        # every judged router was recorded up through the whole window
+        if len(recorded) == len(routers):
+            return (f"{', '.join(names[r] for r in recorded)} {'was' if len(recorded) == 1 else 'were'} "
+                    f"recorded online for the whole window {_local(outage_start, zone)}–{_local(outage_end, zone)}. "
+                    "Check the times."), listed
+        return None, listed
+    first_down = min(a for a, _ in spans)
+    last_back = max(b for _, b in spans)
+    problems = []
+    if outage_start < first_down - WINDOW_SLACK:
+        problems.append(f"the window starts at {_local(outage_start, zone)}, but the router went down at "
+                        f"{_local(first_down, zone)}")
+    if outage_end > last_back + WINDOW_SLACK:
+        problems.append(f"the window ends at {_local(outage_end, zone)}, but the router was back at "
+                        f"{_local(last_back, zone)}")
+    if not problems:
+        return None, listed
+    return ("The outage window does not match the router's own record: " + "; ".join(problems)
+            + ". Use the recorded times."), listed
 
 
 def _credit_seconds(customer: Customer, outage_start: datetime, outage_end: datetime) -> int:
@@ -306,6 +413,8 @@ async def preview_outage_compensation(
 
     routers = await _resolve_routers(db, reseller_id, router_ids)
     router_id_list = [r.id for r in routers]
+    window_warning, recorded = await _window_check(
+        db, reseller_id, routers, bool(router_ids), outage_start, outage_end, now)
 
     affected, skipped_expired = await _collect(
         db, reseller_id, router_id_list, outage_start, outage_end, now,
@@ -343,6 +452,9 @@ async def preview_outage_compensation(
         "outage_end": outage_end.isoformat(),
         "outage_seconds": int((outage_end - outage_start).total_seconds()),
         "routers": [{"id": r.id, "name": r.name} for r in routers],
+        # the named routers' own recorded outages, and what does not match them
+        "recorded_outages": recorded,
+        "window_warning": window_warning,
         "customers": customers[:cap],
         "total_customers": total_customers,
         "customers_truncated": customers_truncated,
@@ -381,6 +493,7 @@ async def apply_outage_compensation(
     note: Optional[str] = None,
     allow_duplicate: bool = False,
     include_expired: bool = False,
+    ignore_router_record: bool = False,
 ) -> dict:
     """Credit every affected customer with the downtime.
 
@@ -397,6 +510,13 @@ async def apply_outage_compensation(
 
     routers = await _resolve_routers(db, reseller_id, router_ids)
     router_id_list = [r.id for r in routers]
+    if not ignore_router_record:
+        window_warning, _ = await _window_check(
+            db, reseller_id, routers, bool(router_ids), outage_start, outage_end, now)
+        if window_warning:
+            raise OutageWindowMismatch(
+                window_warning + " Only if the person says customers really lost service outside the "
+                "router's record, send ignore_router_record=true.")
 
     await _lock_reseller_outage_runs(db, reseller_id)
     overlaps = await _overlapping_runs(

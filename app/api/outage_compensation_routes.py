@@ -19,6 +19,7 @@ from app.services.subscription import enforce_active_subscription
 from app.services.outage_compensation import (
     OutageCompensationError,
     OutageOverlapError,
+    OutageWindowMismatch,
     apply_outage_compensation,
     get_outage_compensation,
     list_outage_compensations,
@@ -48,8 +49,15 @@ class OutageWindowRequest(BaseModel):
 
 class OutageApplyRequest(OutageWindowRequest):
     note: Optional[str] = Field(None, max_length=500)
-    # Required to re-apply when a previous run overlaps this window.
-    allow_duplicate: bool = False
+    # Required to re-apply when a previous run overlaps this window. Only when the person
+    # confirms the customers should be credited twice.
+    allow_duplicate: bool = Field(False, description=(
+        "Credit again a window an earlier compensation already covers. Only when the person "
+        "confirms it; never just to get past the refusal."))
+    # Required when the window runs past the named routers' own recorded outage.
+    ignore_router_record: bool = Field(False, description=(
+        "Apply a window that does not match the router's own recorded outage. Only when the "
+        "person says customers lost service outside it; otherwise use the recorded times."))
 
 
 @router.post("/outage/preview")
@@ -58,7 +66,12 @@ async def preview_outage(
     db: AsyncSession = Depends(get_db),
     token: str = Depends(verify_token),
 ):
-    """Dry run: list who would be credited and by how much. No writes."""
+    """Dry run: list who would be credited and by how much. No writes.
+
+    For an outage on named routers, recorded_outages holds each router's own recorded
+    downtime near the window (local time and UTC) and window_warning says when the window
+    does not match it. Take the window from the router's record (its uptime / outage times),
+    never from a clock time you work out."""
     user = await get_current_user(token, db)
     try:
         return await preview_outage_compensation(
@@ -80,7 +93,12 @@ async def apply_outage(
     db: AsyncSession = Depends(get_db),
     token: str = Depends(verify_token),
 ):
-    """Apply the compensation: extend every affected customer's expiry."""
+    """Apply the compensation: extend every affected customer's expiry.
+
+    409 when the window overlaps an earlier compensation (allow_duplicate). 400 when it runs
+    more than 30 minutes past a named router's own recorded outage: propose it again with the
+    recorded times (preview's recorded_outages); ignore_router_record only when the person says
+    customers lost service outside the router's record."""
     user = await get_current_user(token, db)
     enforce_active_subscription(user)
     try:
@@ -94,9 +112,13 @@ async def apply_outage(
             note=request.note,
             allow_duplicate=request.allow_duplicate,
             include_expired=request.include_expired,
+            ignore_router_record=request.ignore_router_record,
         )
     except OutageOverlapError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except OutageWindowMismatch as e:
+        # 400, not 409: the fix is the right window, not "Do it anyway" (which sets allow_duplicate)
+        raise HTTPException(status_code=400, detail=str(e))
     except OutageCompensationError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
