@@ -126,15 +126,31 @@ def credit_for(prev: Optional[_Seen], now: datetime, away_now: set[str]) -> tupl
     return int(gap), away_now & prev.away
 
 
+def plan_allowed(plan_ids: Optional[set[int]], plan_id: Optional[int]) -> bool:
+    """The reseller's plan choice: None = every hotspot plan, else only those."""
+    return plan_ids is None or (plan_id is not None and plan_id in plan_ids)
+
+
 # ---------------------------------------------------------------------------
 # Database (short sessions only)
 # ---------------------------------------------------------------------------
 
+async def _opted_in(db) -> dict[int, Optional[set[int]]]:
+    """Reseller id -> plan ids online time covers (None = all hotspot plans)."""
+    rows = (await db.execute(
+        select(PortalSettings.user_id, PortalSettings.online_time_plan_ids)
+        .where(PortalSettings.count_online_time_only.is_(True))
+    )).all()
+    out: dict[int, Optional[set[int]]] = {}
+    for uid, ids in rows:
+        out[uid] = None if ids is None else {int(i) for i in ids if str(i).lstrip("-").isdigit()}
+    return out
+
+
 async def load_targets(now: datetime) -> list[Target]:
     async with database.async_session() as db:
-        reseller_ids = (await db.execute(
-            select(PortalSettings.user_id).where(PortalSettings.count_online_time_only.is_(True))
-        )).scalars().all()
+        opted = await _opted_in(db)
+        reseller_ids = list(opted)
         if not reseller_ids:
             await db.commit()
             return []
@@ -152,7 +168,8 @@ async def load_targets(now: datetime) -> list[Target]:
         if targets:
             rows = (await db.execute(
                 select(Customer.id, Customer.router_id, Customer.mac_address,
-                       Customer.expiry, Customer.grace_period_minutes)
+                       Customer.expiry, Customer.grace_period_minutes,
+                       Customer.user_id, Customer.plan_id)
                 .where(Customer.router_id.in_(list(targets)),
                        Customer.user_id.in_(reseller_ids),
                        Customer.status == CustomerStatus.ACTIVE,
@@ -161,7 +178,9 @@ async def load_targets(now: datetime) -> list[Target]:
                        Customer.mac_address.isnot(None),
                        Customer.expiry > access_floor(now))
             )).all()
-            for cid, rid, raw_mac, expiry, grace in rows:
+            for cid, rid, raw_mac, expiry, grace, uid, plan_id in rows:
+                if not plan_allowed(opted.get(uid), plan_id):
+                    continue
                 eff = effective_expiry_of(expiry, grace)
                 mac = normalize_mac(raw_mac)
                 if mac and eff and eff > now:
@@ -176,16 +195,15 @@ async def apply_credit(router_id: int, customer_ids: list[int], seconds: int, no
     if not customer_ids or seconds <= 0:
         return done
     async with database.async_session() as db:
-        opted_in = {uid for uid in (await db.execute(
-            select(PortalSettings.user_id).where(PortalSettings.count_online_time_only.is_(True))
-        )).scalars().all()}
+        opted_in = await _opted_in(db)
         rows = (await db.execute(
             select(Customer).where(Customer.id.in_(customer_ids)).with_for_update(skip_locked=True)
         )).scalars().all()
         for c in rows:
             if (c.router_id != router_id or c.user_id not in opted_in
                     or c.status != CustomerStatus.ACTIVE or c.pppoe_username
-                    or c.subscription_owner_id is not None or not c.expiry):
+                    or c.subscription_owner_id is not None or not c.expiry
+                    or not plan_allowed(opted_in[c.user_id], c.plan_id)):
                 continue
             eff = effective_expiry_of(c.expiry, c.grace_period_minutes)
             if not eff or eff <= now:

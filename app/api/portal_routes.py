@@ -2,11 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
-from typing import Optional, Literal
+from typing import List, Optional, Literal
 from datetime import datetime
 
 from app.db.database import get_db
-from app.db.models import PortalSettings, Router, User
+from app.db.models import Plan, PortalSettings, Router, User
 from app.services.auth import verify_token, get_current_user
 from app.services.subscription import enforce_active_subscription
 from app.services.router_helpers import get_router_by_id
@@ -136,6 +136,7 @@ class PortalSettingsUpdate(BaseModel):
     featured_plan_ids: Optional[str] = Field(None, description="Plans highlighted at the top of the login page (comma-separated ids). To keep a plan off the page, hide the plan instead.")
     show_plan_speed: Optional[bool] = None
     count_online_time_only: Optional[bool] = Field(None, description="Hotspot plans count only the time the customer's device is on the network. Off = clock time.")
+    online_time_plan_ids: Optional[List[int]] = Field(None, description="Plans the online-time setting applies to. Send null for all hotspot plans.")
     plan_sort_order: Optional[str] = None
 
     @field_validator("color_theme")
@@ -217,6 +218,7 @@ def _settings_to_dict(s: PortalSettings) -> dict:
         "featured_plan_ids": s.featured_plan_ids,
         "show_plan_speed": s.show_plan_speed,
         "count_online_time_only": bool(s.count_online_time_only),
+        "online_time_plan_ids": s.online_time_plan_ids,
         "plan_sort_order": s.plan_sort_order or DEFAULT_PLAN_SORT_ORDER,
         # Timestamps
         "created_at": s.created_at.isoformat() if s.created_at else None,
@@ -308,6 +310,19 @@ async def update_portal_settings(
         if field in raw and field not in changed:
             setattr(settings, field, getattr(request, field))
             changed.append(field)
+
+    # Plans the online-time setting covers. null = all hotspot plans; a list
+    # keeps only the reseller's own plans (an unknown id is dropped).
+    if "online_time_plan_ids" in request.model_fields_set:
+        wanted = request.online_time_plan_ids
+        if wanted is None:
+            settings.online_time_plan_ids = None
+        else:
+            own = set((await db.execute(
+                select(Plan.id).where(Plan.user_id == user.id, Plan.id.in_(list(set(wanted))))
+            )).scalars().all())
+            settings.online_time_plan_ids = sorted(own)
+        changed.append("online_time_plan_ids")
 
     settings.updated_at = datetime.utcnow()
     # Show Ads off stops the clock on the reseller's sold ads; on moves their

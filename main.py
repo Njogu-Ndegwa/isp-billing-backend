@@ -2106,6 +2106,11 @@ async def run_portal_settings_migrations():
             "ALTER TABLE portal_settings "
             "ADD COLUMN IF NOT EXISTS count_online_time_only BOOLEAN NOT NULL DEFAULT FALSE"
         ))
+        # Which plans online time applies to (NULL = all hotspot plans).
+        await conn.execute(sa_text(
+            "ALTER TABLE portal_settings "
+            "ADD COLUMN IF NOT EXISTS online_time_plan_ids JSON"
+        ))
         # Portal package ordering. Existing rows keep the legacy merchandised
         # order ('default') so no reseller's portal re-orders itself on deploy.
         await conn.execute(sa_text("""
