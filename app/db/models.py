@@ -2458,6 +2458,8 @@ class PortalSettings(Base):
     # Hotspot plans count only the time the customer's device is on the network
     # (app/services/online_time_credit.py). Off = plans run on clock time.
     count_online_time_only = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Plan ids the online-time setting applies to; NULL = every hotspot plan.
+    online_time_plan_ids = Column(JSON, nullable=True)
 
     # ── Social / community links ──────────────────────────────────────────────
     facebook_url = Column(String(500), nullable=True)

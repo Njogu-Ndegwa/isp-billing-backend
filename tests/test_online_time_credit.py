@@ -92,10 +92,12 @@ def wired(session_factory, monkeypatch):
     otc.reset_state()
 
 
-async def _setup(db, opted_in=True, expiry_hours=2, **cust_kw):
+async def _setup(db, opted_in=True, expiry_hours=2, plan_ids="all", **cust_kw):
     reseller = await make_reseller(db)
-    db.add(PortalSettings(user_id=reseller.id, count_online_time_only=opted_in))
     plan = await make_plan(db, reseller)
+    chosen = None if plan_ids == "all" else (plan_ids if plan_ids is not None else [plan.id])
+    db.add(PortalSettings(user_id=reseller.id, count_online_time_only=opted_in,
+                          online_time_plan_ids=chosen))
     router = await make_router(db, reseller, ip_address=IP)
     expiry = (datetime.utcnow() + timedelta(hours=expiry_hours)).replace(microsecond=0)
     c = await make_customer(db, reseller, plan, router, status=CustomerStatus.ACTIVE,
@@ -214,3 +216,34 @@ async def test_payment_resets_the_credit(db, session_factory):
     row = (await db.execute(select(Customer).where(Customer.id == c.id))).scalars().one()
     await db.refresh(row)
     assert row.online_time_credit_seconds == 0
+
+
+# --- plan choice ----------------------------------------------------------------
+
+def test_plan_choice_none_means_every_plan():
+    assert otc.plan_allowed(None, 5)
+    assert otc.plan_allowed({5, 6}, 5)
+    assert not otc.plan_allowed({6}, 5)
+    assert not otc.plan_allowed(set(), 5)
+    assert not otc.plan_allowed({5}, None)
+
+
+@pytest.mark.asyncio
+async def test_customer_on_a_chosen_plan_gets_credit(db, wired, session_factory):
+    router, c, expiry = await _setup(db, plan_ids=None)   # None here = [this plan]
+    wired[IP] = FakeRouterOS([])
+    _prime(router.id, {MAC})
+
+    assert await otc.online_time_credit_background() == 1
+    new_expiry, _ = await _expiry(session_factory, c.id)
+    assert new_expiry > expiry
+
+
+@pytest.mark.asyncio
+async def test_customer_on_a_plan_left_out_keeps_clock_time(db, wired, session_factory):
+    router, c, expiry = await _setup(db, plan_ids=[999999])
+    wired[IP] = FakeRouterOS([])
+    _prime(router.id, {MAC})
+
+    assert await otc.online_time_credit_background() == 0
+    assert (await _expiry(session_factory, c.id)) == (expiry, 0)
