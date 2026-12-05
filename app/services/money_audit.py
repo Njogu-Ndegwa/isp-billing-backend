@@ -81,7 +81,12 @@ async def find_orphan_payouts(db: AsyncSession) -> list[dict]:
     backing_txn = exists(
         select(B2BTransaction.id).where(
             B2BTransaction.payout_id == ResellerPayout.id,
-            B2BTransaction.status == B2BTransactionStatus.COMPLETED,
+            # A reversed payout really did settle first; its compensating
+            # row (payment_method mpesa_b2b_reversal) restores the balance.
+            B2BTransaction.status.in_([
+                B2BTransactionStatus.COMPLETED,
+                B2BTransactionStatus.REVERSED,
+            ]),
         )
     )
     rows = (

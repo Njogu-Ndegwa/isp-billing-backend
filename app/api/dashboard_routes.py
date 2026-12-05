@@ -1503,7 +1503,11 @@ async def get_reseller_account_statement(
             "type": "payout",
             "id": p.id,
             "amount": p.amount,
-            "description": f"Payout via {p.payment_method}",
+            "description": (
+                "Payout reversed by the receiving paybill/till (returned to balance)"
+                if p.payment_method == "mpesa_b2b_reversal"
+                else f"Payout via {p.payment_method}"
+            ),
             "reference": p.reference,
             "notes": p.notes,
             "date": p.created_at.isoformat(),

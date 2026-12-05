@@ -1933,6 +1933,18 @@ class ResellerPayout(Base):
                 "payment_method = 'mpesa_b2b' AND reference IS NOT NULL"
             ),
         ),
+        # Compensating row for a reversed B2B payout: one per reversal receipt.
+        Index(
+            "uq_reseller_payouts_reversal_reference",
+            "reference",
+            unique=True,
+            postgresql_where=text(
+                "payment_method = 'mpesa_b2b_reversal' AND reference IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "payment_method = 'mpesa_b2b_reversal' AND reference IS NOT NULL"
+            ),
+        ),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -1974,11 +1986,26 @@ class B2BTransactionStatus(str, enum.Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     TIMEOUT = "timeout"
+    # Completed, then reversed by the receiving paybill/till. Safaricom sends no
+    # callback for this; it is recorded from the org statement upload
+    # (app/services/b2b_reversals.py), which also re-owes the amount.
+    REVERSED = "reversed"
 
 
 class B2BTransaction(Base):
     """Tracks M-Pesa B2B payout API calls to resellers."""
     __tablename__ = "b2b_transactions"
+    __table_args__ = (
+        # One statement reversal receipt can reverse exactly one payout; the
+        # backstop that makes re-uploading a statement a no-op.
+        Index(
+            "uq_b2b_transactions_reversal_receipt",
+            "reversal_receipt",
+            unique=True,
+            postgresql_where=text("reversal_receipt IS NOT NULL"),
+            sqlite_where=text("reversal_receipt IS NOT NULL"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     reseller_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -2011,10 +2038,18 @@ class B2BTransaction(Base):
     triggered_by = Column(String(20), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
     completed_at = Column(DateTime, nullable=True)
+    # Reversal by the receiving business, read off the M-Pesa org statement.
+    # reversal_amount is the principal the statement says came back (compare
+    # with net_amount, not amount: amount is the gross balance incl. our fee).
+    reversal_receipt = Column(String(255), nullable=True)
+    reversal_amount = Column(Float, nullable=True)
+    reversed_at = Column(DateTime, nullable=True)
+    reversal_payout_id = Column(Integer, ForeignKey("reseller_payouts.id"), nullable=True)
+    reversal_charge_id = Column(Integer, ForeignKey("reseller_transaction_charges.id"), nullable=True)
 
     reseller = relationship("User", backref="b2b_transactions")
-    payout = relationship("ResellerPayout")
-    charge = relationship("ResellerTransactionCharge")
+    payout = relationship("ResellerPayout", foreign_keys=[payout_id])
+    charge = relationship("ResellerTransactionCharge", foreign_keys=[charge_id])
 
 
 class DeviceType(str, enum.Enum):
