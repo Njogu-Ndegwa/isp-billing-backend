@@ -938,6 +938,13 @@
   "welcome_title",
   "whatsapp_group_url"
  ],
+ "pppoe_setup_window_settings": [
+  "created_at",
+  "enabled",
+  "minutes",
+  "updated_at",
+  "user_id"
+ ],
  "provisioning_attempts": [
   "access_seen_at",
   "attempt_count",

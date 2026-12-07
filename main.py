@@ -178,6 +178,7 @@ from app.api.router_ap_routes import router as router_ap_router
 from app.api.router_wifi_routes import router as router_wifi_router
 from app.api.customer_cpe_routes import router as customer_cpe_router
 from app.api.pppoe_device_lock_routes import router as pppoe_device_lock_router
+from app.api.pppoe_setup_window_routes import router as pppoe_setup_window_router
 from app.api.assistant_routes import router as assistant_router, admin_router as admin_assistant_router
 
 app.include_router(session_monitor_router)
@@ -243,6 +244,7 @@ app.include_router(router_ap_router)
 app.include_router(router_wifi_router)
 app.include_router(customer_cpe_router)
 app.include_router(pppoe_device_lock_router)
+app.include_router(pppoe_setup_window_router)
 app.include_router(assistant_router)
 app.include_router(admin_assistant_router)
 
@@ -2417,16 +2419,17 @@ async def run_messaging_migrations():
             MessagingProviderAccount,
             MessagingSettings, SmsCreditAccount, SmsCreditTransaction,
             CustomerExpirySmsSettings, SmsCreditOrder, MessageTemplate, SmsCampaign, SmsMessage,
-            ResellerInboxMessage,
+            ResellerInboxMessage, PppoeSetupWindowSettings,
         )
         # Explicit startup create_all target: customer_expiry_sms_settings.
+        # Explicit startup create_all target: pppoe_setup_window_settings.
         # messaging_provider_accounts must precede sms_messages: the latter
         # carries a FK to it.
         targets = [
             MessagingSettings, MessagingProviderAccount, SmsCreditAccount,
             CustomerExpirySmsSettings, SmsCreditTransaction,
             SmsCreditOrder, MessageTemplate, SmsCampaign, SmsMessage,
-            ResellerInboxMessage,
+            ResellerInboxMessage, PppoeSetupWindowSettings,
         ]
         to_create = [m.__table__ for m in targets if m.__tablename__ not in tables]
         if to_create:
