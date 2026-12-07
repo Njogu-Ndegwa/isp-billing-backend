@@ -372,30 +372,73 @@ async def _resume_pppoe_on_router(customer_id: int) -> dict:
     return pushed
 
 
+def _check_resumable_unpaused(customer: Customer, kind: Optional[str], now: datetime) -> None:
+    """Raise PauseError unless a deactivated/suspended customer can be resumed.
+
+    Resumable = PPPoE or static IP, INACTIVE, own subscription, a router, and
+    an expiry still in the future (paid time left).
+    """
+    if kind is None:
+        raise PauseError(400, "Only PPPoE and static-IP customers can be resumed.")
+    if customer.subscription_owner_id is not None:
+        raise PauseError(
+            400, "This device shares another customer's subscription. Resume that customer instead.",
+        )
+    if customer.router is None:
+        raise PauseError(400, "Customer has no router assigned")
+    if customer.expiry is None or customer.expiry <= now:
+        raise PauseError(
+            400,
+            "This customer has no paid time left to resume. "
+            "Record a payment or set the correct expiry first.",
+        )
+    if kind == KIND_PPPOE:
+        if not customer.pppoe_username:
+            raise PauseError(400, "Customer does not have PPPoE credentials")
+        if not customer.pppoe_password:
+            raise PauseError(
+                400, "This customer's PPPoE password is not saved. Save it on the customer first, then resume.",
+            )
+    elif not normalize_static_ip(customer.static_ip):
+        raise PauseError(400, "Customer has no valid static IP")
+
+
 async def resume_customer(customer_id: int, *, actor, source: str = "admin") -> dict:
     """Resume a paused customer: expiry = now + paused time, ACTIVE, router back on.
 
     The DB change is committed first; a router that cannot be reached right
     now does not undo the resume -- PPPoE delivery retries on its own and the
     static-IP enforcement job re-applies access on its next full pass.
-    Resuming an ACTIVE, unpaused customer is a no-op.
+    Resuming an ACTIVE, unpaused customer is a no-op. An INACTIVE, unpaused
+    customer (Deactivate PPPoE / Suspend static IP) with paid time left is
+    switched back on with its expiry unchanged.
     """
     now = datetime.utcnow()
     async with db_module.async_session() as db:
         customer = await _load(db, customer_id, actor)
-        if not is_paused(customer):
-            await db.commit()
-            if customer.status == CustomerStatus.ACTIVE:
-                return _result(customer, already_active=True, router_result="unchanged")
-            raise PauseError(400, "This customer is not paused.")
         kind = _kind(customer)
-        remaining = max(0, int(customer.paused_remaining_seconds or 0))
-        new_expiry = now + timedelta(seconds=remaining)
-        # Clear the pause before flipping status so the before_flush hook
-        # (which credits paused time on other activations) has nothing to do.
-        _clear_pause(customer)
-        customer.expiry = new_expiry
-        customer.status = CustomerStatus.ACTIVE
+        if not is_paused(customer):
+            if customer.status == CustomerStatus.ACTIVE:
+                await db.commit()
+                return _result(customer, already_active=True, router_result="unchanged")
+            # Not paused, but cut off by Deactivate PPPoE / Suspend static IP
+            # with paid time still left: switch access back on and keep the
+            # expiry exactly as it is (no payment, no new period).
+            _check_resumable_unpaused(customer, kind, now)
+            restored_seconds = int((customer.expiry - now).total_seconds())
+            new_expiry = customer.expiry
+            customer.status = CustomerStatus.ACTIVE
+            was_paused = False
+        else:
+            restored_seconds = max(0, int(customer.paused_remaining_seconds or 0))
+            new_expiry = now + timedelta(seconds=restored_seconds)
+            # Clear the pause before flipping status so the before_flush hook
+            # (which credits paused time on other activations) has nothing to do.
+            _clear_pause(customer)
+            customer.expiry = new_expiry
+            customer.status = CustomerStatus.ACTIVE
+            was_paused = True
+        remaining = restored_seconds
         await db.commit()
         out = _result(customer, already_active=False)
         router_id = customer.router_id
@@ -422,13 +465,18 @@ async def resume_customer(customer_id: int, *, actor, source: str = "admin") -> 
         "fup_blocked": "router left off: data cap reached this period",
         "skipped": "no router change needed",
     }.get(router_result, f"router not updated yet: {router_error or 'will retry'}")
+    expiry_note = (
+        f"new expiry {new_expiry:%Y-%m-%d %H:%M} UTC ({format_duration(remaining)} restored)"
+        if was_paused else
+        f"expiry unchanged {new_expiry:%Y-%m-%d %H:%M} UTC ({format_duration(remaining)} left, no payment recorded)"
+    )
     await record_customer_event(
         customer_id, "customer_resumed",
-        f"{who}, new expiry {new_expiry:%Y-%m-%d %H:%M} UTC "
-        f"({format_duration(remaining)} restored); {router_note}",
+        f"{who}, {expiry_note}; {router_note}",
         severity="info" if router_result in ("ok", "skipped", "fup_blocked") else "warning",
         source=source, actor=actor, user_id=owner_id, router_id=router_id,
-        details={"restored_seconds": remaining, "router_result": router_result},
+        details={"restored_seconds": remaining, "router_result": router_result,
+                 "was_paused": was_paused},
     )
     return out
 

@@ -297,11 +297,90 @@ async def test_resume_of_a_customer_that_is_not_paused(db, monkeypatch):
     out = await customer_routes.resume_customer_api(customer.id, db, "t")
     assert out["already_active"] is True
 
+    # Inactive and out of paid time: nothing to resume.
     customer.status = CustomerStatus.INACTIVE
+    customer.expiry = datetime.utcnow() - timedelta(minutes=1)
     await db.commit()
     with pytest.raises(HTTPException) as exc:
         await customer_routes.resume_customer_api(customer.id, db, "t")
     assert exc.value.status_code == 400
+    assert "no paid time left" in exc.value.detail
+
+
+# --- resume after Deactivate PPPoE / Suspend static IP ---------------------------
+
+async def test_resume_deactivated_pppoe_keeps_expiry_and_restores_the_secret(db, monkeypatch):
+    reseller, router, customer = await _pppoe(db, days_left=9)
+    monkeypatch.setattr(customer_routes, "get_current_user", _user_getter(reseller))
+    fake = FakeRouter()
+    _install(monkeypatch, fake)
+    # What Deactivate PPPoE leaves behind: INACTIVE, expiry untouched, not paused.
+    customer.status = CustomerStatus.INACTIVE
+    await db.commit()
+    expiry = customer.expiry
+
+    out = await customer_routes.resume_customer_api(customer.id, db, "t")
+
+    assert out["status"] == "active" and out["router_result"] == "ok"
+    assert out["is_paused"] is False
+    await db.refresh(customer)
+    assert customer.status == CustomerStatus.ACTIVE
+    assert customer.expiry == expiry  # no new period, no payment
+    (payload,) = fake.provisioned
+    assert payload["pppoe_username"] == "kk-joe" and payload["pppoe_password"] == "s3cret"
+    assert payload["router_ip"] == router.ip_address
+    (event,) = await _events(db, customer.id, "customer_resumed")
+    assert "expiry unchanged" in event.message and "no payment recorded" in event.message
+    assert event.details["was_paused"] is False
+
+
+async def test_resume_suspended_static_ip_keeps_expiry(db, monkeypatch):
+    reseller, _, customer = await _static(db)
+    monkeypatch.setattr(customer_routes, "get_current_user", _user_getter(reseller))
+    fake = FakeRouter()
+    _install(monkeypatch, fake)
+    customer.status = CustomerStatus.INACTIVE  # what Suspend static IP leaves
+    await db.commit()
+    expiry = customer.expiry
+
+    out = await customer_routes.resume_customer_api(customer.id, db, "t")
+
+    assert out["router_result"] == "ok"
+    assert fake.static_calls == [(customer.id, {"action": "static_ip_resume"})]
+    await db.refresh(customer)
+    assert customer.status == CustomerStatus.ACTIVE and customer.expiry == expiry
+
+
+async def test_resume_deactivated_pppoe_without_saved_password_is_refused(db, monkeypatch):
+    reseller, _, customer = await _pppoe(db)
+    monkeypatch.setattr(customer_routes, "get_current_user", _user_getter(reseller))
+    fake = FakeRouter()
+    _install(monkeypatch, fake)
+    customer.status = CustomerStatus.INACTIVE
+    customer.pppoe_password = None
+    await db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        await customer_routes.resume_customer_api(customer.id, db, "t")
+    assert exc.value.status_code == 400 and "password is not saved" in exc.value.detail
+    await db.refresh(customer)
+    assert customer.status == CustomerStatus.INACTIVE
+    assert fake.provisioned == []
+
+
+async def test_another_reseller_cannot_resume_a_deactivated_customer(db, monkeypatch):
+    _, _, customer = await _pppoe(db)
+    other = await make_reseller(db)
+    monkeypatch.setattr(customer_routes, "get_current_user", _user_getter(other))
+    _install(monkeypatch, FakeRouter())
+    customer.status = CustomerStatus.INACTIVE
+    await db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        await customer_routes.resume_customer_api(customer.id, db, "t")
+    assert exc.value.status_code == 404
+    await db.refresh(customer)
+    assert customer.status == CustomerStatus.INACTIVE
 
 
 async def test_static_ip_pause_and_resume(db, monkeypatch):
