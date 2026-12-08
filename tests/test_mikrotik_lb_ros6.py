@@ -114,7 +114,7 @@ def test_apply_ros6_plain_probe_recursive_routes_with_routing_mark():
     mangle = _commands(api, "/ip/firewall/mangle/add")
     assert [a["comment"] for a in mangle][:2] == [
         "ISP_BILLING_PCC_UNAUTH_GUARD_V2", "ISP_BILLING_PCC_BYPASS"]
-    assert [a["new-routing-mark"] for a in mangle if a["action"] == "mark-routing"] \
+    assert [a["new-routing-mark"] for a in mangle if a["action"] == "mark-routing" and "connection-mark" in a] \
         == ["to_wan1", "to_wan2"]
 
 

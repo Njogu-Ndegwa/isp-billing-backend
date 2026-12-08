@@ -85,6 +85,21 @@ LB_PAID_MIN_TIMEOUT_SECONDS = 60
 
 GUARD_COMMENT = "ISP_BILLING_PCC_UNAUTH_GUARD_V2"
 BYPASS_COMMENT = "ISP_BILLING_PCC_BYPASS"
+
+# Link checks ping PROBE_IPS through a /32 route pinned to each WAN. Those IPs
+# are public DNS resolvers, and the /32 also catches CUSTOMER traffic to them:
+# when a WAN dies, every customer whose DNS is that IP (all PPPoE profiles hand
+# out 8.8.8.8) is "connected, no internet" while the other line is fine.
+# Kainan home #1 (router 628, 2026-12-08): fibre down, 8.8.8.8 pinned to it,
+# modem line idle at 27 Mbps; this rule took it to ~110 Mbps in a minute.
+# The rule sends forwarded traffic for the probe IPs through to_wan1, which
+# fails over across every WAN; the router's own probe pings never traverse
+# prerouting, so the link check still tests its own line honestly.
+# It sits directly AFTER the unauth guard: marking an unauth hotspot client's
+# DNS (dst-natted to the router after mangle) would forward it out instead of
+# to the portal — the bench-proven portal killer.
+PROBE_DST_LIST = "LB_PROBE_DST"
+PROBE_DST_COMMENT = "ISP_BILLING_PCC_PROBE_DST_FAILOVER"
 COMMENT_PREFIX = "ISP_BILLING"
 
 # Settle delays after route/rule writes (tests set these to 0).
@@ -908,6 +923,65 @@ def _add_mangle(api, report: dict, comment: str, args: dict,
     return _wr(api, report, f"mangle.add.{comment}", "/ip/firewall/mangle/add", args)
 
 
+def _probe_dst_rule_args() -> dict:
+    return {"chain": "prerouting", "action": "mark-routing",
+            "new-routing-mark": _table_name(0), "passthrough": "no",
+            "dst-address-list": PROBE_DST_LIST}
+
+
+def _ensure_probe_dst_failover(api, report: dict, probes: List[str]) -> str:
+    """Keep customer traffic for the probe IPs off a dead WAN (see PROBE_DST_COMMENT).
+
+    *probes* are the IPs that have a per-WAN /32 probe route on this router; an
+    empty list (ROS6 "direct" mode has no probe routes) removes the rule.
+    Returns ``unchanged`` / ``installed`` / ``removed`` / ``failed``.
+    """
+    al = _rd(api, "/ip/firewall/address-list/print", [".id", "list", "address", "comment"])
+    have = {a.get("address"): a for a in al if a.get("list") == PROBE_DST_LIST}
+    rows = _rd(api, "/ip/firewall/mangle/print")
+    ours = [r for r in rows if r.get("comment") == PROBE_DST_COMMENT]
+
+    if not probes:
+        for r in ours:
+            _wr(api, report, "mangle.remove." + PROBE_DST_COMMENT,
+                "/ip/firewall/mangle/remove", {".id": r[".id"]})
+        for a in have.values():
+            if (a.get("comment") or "").startswith(COMMENT_PREFIX):
+                _wr(api, report, f"address_list.remove.{PROBE_DST_LIST}.{a.get('address')}",
+                    "/ip/firewall/address-list/remove", {".id": a[".id"]})
+        return "removed" if ours else "unchanged"
+
+    for ip in probes:
+        if ip not in have:
+            _wr(api, report, f"address_list.add.{PROBE_DST_LIST}.{ip}",
+                "/ip/firewall/address-list/add",
+                {"list": PROBE_DST_LIST, "address": ip, "comment": PROBE_DST_COMMENT})
+    for ip, a in have.items():
+        if ip not in probes and (a.get("comment") or "") == PROBE_DST_COMMENT:
+            _wr(api, report, f"address_list.remove.{PROBE_DST_LIST}.{ip}",
+                "/ip/firewall/address-list/remove", {".id": a[".id"]})
+
+    args = _probe_dst_rule_args()
+    static = [r for r in rows if r.get("dynamic") != "true"]
+    gpos = next((i for i, r in enumerate(static) if r.get("comment") == GUARD_COMMENT), None)
+    if gpos is None:
+        report.setdefault("warnings", []).append(
+            "no unauth guard rule, so the probe-destination failover rule was not added")
+        return "failed"
+    nxt = static[gpos + 1] if gpos + 1 < len(static) else None
+    if (len(ours) == 1 and nxt is ours[0] and _row_matches(ours[0], args)
+            and ours[0].get("disabled") != "true"):
+        return "unchanged"
+    for r in ours:
+        _wr(api, report, "mangle.remove." + PROBE_DST_COMMENT,
+            "/ip/firewall/mangle/remove", {".id": r[".id"]})
+    rows = [r for r in _rd(api, "/ip/firewall/mangle/print") if r.get("dynamic") != "true"]
+    gpos = next(i for i, r in enumerate(rows) if r.get("comment") == GUARD_COMMENT)
+    before = rows[gpos + 1].get(".id") if gpos + 1 < len(rows) else None
+    ok = _add_mangle(api, report, PROBE_DST_COMMENT, args, before=before)
+    return "installed" if ok else "failed"
+
+
 def _reconcile_mangle(api, report: dict, plan: List[tuple]) -> str:
     """Bring the managed mangle block to *plan*. Returns the mode taken:
 
@@ -1203,6 +1277,14 @@ def lb_apply(api, wan_ports: List[str]) -> dict:
     report["mangle_mode"] = _reconcile_mangle(api, report, _mangle_plan(lan_bridge, n))
     if report.get("aborted"):
         return report
+
+    # 6b. customer traffic for the probe IPs follows a LIVE WAN, not the /32
+    #     probe route of a dead one. v6 "direct" mode has no probe routes.
+    probe_routed = probes
+    if major == 6:
+        mode, _ = _v6_wan_route_plan(wan_ports, _v6_wan_leases(api, wan_ports))
+        probe_routed = probes if mode == "recursive" else []
+    report["probe_dst_failover"] = _ensure_probe_dst_failover(api, report, probe_routed)
 
     # 7. now that no rule routes into them, drop routes/tables of WANs that
     #    are no longer in the set (v7; v6 reconciled them in step 2).
@@ -1742,6 +1824,8 @@ def lb_rollback(api) -> dict:
 
     mark_rows = _indexed(_MARK_COMMENT_RE)
     route_rows = _indexed(_ROUTE_COMMENT_RE)
+    # Marks into to_wan1, which goes in step 5c: removed before the guard.
+    probe_rows = [r for r in mangle if r.get("comment") == PROBE_DST_COMMENT]
     head_rows = ([r for r in mangle if r.get("comment") == GUARD_COMMENT]
                  + [r for r in mangle if r.get("comment") == BYPASS_COMMENT])
 
@@ -1755,7 +1839,7 @@ def lb_rollback(api) -> dict:
             {".id": row[".id"], "disabled": "yes"})
 
     # 3: remove managed mangle rules — marks, routes, then guard/bypass last.
-    for row in mark_rows + route_rows + head_rows:
+    for row in mark_rows + route_rows + probe_rows + head_rows:
         _wr(api, report, f"mangle.remove.{row.get('comment')}", "/ip/firewall/mangle/remove",
             {".id": row[".id"]})
 
@@ -1777,6 +1861,10 @@ def lb_rollback(api) -> dict:
     kept = []
     for entry in al:
         lst = entry.get("list")
+        if lst == PROBE_DST_LIST:
+            _wr(api, report, f"address_list.remove.{lst}.{entry.get('address')}",
+                "/ip/firewall/address-list/remove", {".id": entry[".id"]})
+            continue
         if lst not in (LB_SRC_LIST, LB_BYPASS_LIST, LB_PAID_LIST):
             continue
         comment = entry.get("comment") or ""
@@ -1827,6 +1915,9 @@ def lb_rollback(api) -> dict:
             "WAN1's DHCP client adds no default route (add-default-route=no), so the "
             "checked default routes were kept to keep the router online; balancing "
             "is off.")
+        report["warnings"].append(
+            "The per-line probe routes were kept too: while a line is down, customer "
+            "traffic to that line's probe IP (e.g. 8.8.8.8 DNS) still goes into it.")
     else:
         report["state"] = ("LB off; router on plain WAN1. Secondary DHCP clients and "
                            "interface-list memberships left in place (harmless).")
