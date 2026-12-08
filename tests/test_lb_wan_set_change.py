@@ -106,7 +106,8 @@ def test_two_to_three_wan_upgrade_rebuilds_three_way_pcc_in_order():
     assert _classifiers(api) == ["both-addresses:3/0", "both-addresses:3/1",
                                  "both-addresses:3/2"]
     assert api.mangle_rules[-1]["comment"] == "reseller own rule"
-    route_rules = [r for r in api.mangle_rules if r.get("action") == "mark-routing"]
+    route_rules = [r for r in api.mangle_rules
+                   if r.get("action") == "mark-routing" and "connection-mark" in r]
     assert [(r["connection-mark"], r["new-routing-mark"]) for r in route_rules] == [
         ("WAN1_conn", "to_wan1"), ("WAN2_conn", "to_wan2"), ("WAN3_conn", "to_wan3")]
 
@@ -219,7 +220,10 @@ def test_misordered_guard_triggers_full_rebuild_with_guard_first():
     assert removed.index("ISP_BILLING_PCC_UNAUTH_GUARD_V2") > max(
         removed.index("ISP_BILLING_PCC_MARK_WAN1"), removed.index("ISP_BILLING_PCC_MARK_WAN2"))
     added = [a["comment"] for c, a in api.commands if c == "/ip/firewall/mangle/add"]
-    assert added == _expected_block(2)
+    assert added == _expected_block(2) + ["ISP_BILLING_PCC_PROBE_DST_FAILOVER"]
+    # ...and it lands directly behind the new guard, never in front of it
+    order = [r.get("comment") for r in api.mangle_rules]
+    assert order.index("ISP_BILLING_PCC_PROBE_DST_FAILOVER") ==         order.index("ISP_BILLING_PCC_UNAUTH_GUARD_V2") + 1
 
 
 def test_failed_add_during_rebuild_leaves_old_block_working():

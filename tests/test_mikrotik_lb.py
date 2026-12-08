@@ -241,6 +241,7 @@ def test_apply_orders_guard_before_bypass_before_marks_before_routes():
         "ISP_BILLING_PCC_MARK_WAN2",
         "ISP_BILLING_PCC_ROUTE_WAN1",
         "ISP_BILLING_PCC_ROUTE_WAN2",
+        "ISP_BILLING_PCC_PROBE_DST_FAILOVER",
     ]
 
     guard = _commands(api, "/ip/firewall/mangle/add")[0]
@@ -339,12 +340,14 @@ def test_rollback_disables_marks_before_routes_before_guard_removal():
     removed = [id_to_comment.get(a[".id"])
                for cmd, a in api.commands
                if cmd == "/ip/firewall/mangle/remove"]
-    # marks removed before routes, guard/bypass strictly last
+    # marks removed before routes, then the probe-destination rule (it marks
+    # into to_wan1, which goes later), guard/bypass strictly last
     assert removed == [
         "ISP_BILLING_PCC_MARK_WAN1",
         "ISP_BILLING_PCC_MARK_WAN2",
         "ISP_BILLING_PCC_ROUTE_WAN1",
         "ISP_BILLING_PCC_ROUTE_WAN2",
+        "ISP_BILLING_PCC_PROBE_DST_FAILOVER",
         "ISP_BILLING_PCC_UNAUTH_GUARD_V2",
         "ISP_BILLING_PCC_BYPASS",
     ]
@@ -670,3 +673,75 @@ def test_rollback_removes_main_routes_when_wan1_dhcp_default_exists():
     report = mikrotik_lb.lb_rollback(api)
     assert report["kept_failover_routes"] == []
     assert [r[".id"] for r in api.routes] == ["*DD1"]
+
+
+# ---------------------------------------------------------------------------
+# Probe-destination failover: the /32 probe route of a dead WAN must not swallow
+# customer traffic to that IP (router 628, 2026-12-08: every PPPoE customer's
+# DNS was 8.8.8.8, pinned to a dead fibre — "connected, no internet").
+# ---------------------------------------------------------------------------
+
+def _mangle_order(api):
+    return [r.get("comment") for r in api.mangle_rules]
+
+
+def test_apply_routes_customer_traffic_for_probe_ips_via_failover_table():
+    api = FakeLBAPI(dhcp_clients=[
+        {"interface": "ether1", "status": "bound", "gateway": "41.90.1.1",
+         "address": "41.90.1.20/24"},
+        {"interface": "ether2", "status": "bound", "gateway": "10.20.0.1",
+         "address": "10.20.0.5/24"},
+    ])
+    report = mikrotik_lb.lb_apply(api, ["ether1", "ether2"])
+
+    assert report["probe_dst_failover"] == "installed"
+    order = _mangle_order(api)
+    # directly after the unauth guard: unauth hotspot DNS is never marked
+    assert order.index(mikrotik_lb.PROBE_DST_COMMENT) == order.index(mikrotik_lb.GUARD_COMMENT) + 1
+    rule = next(r for r in api.mangle_rules if r.get("comment") == mikrotik_lb.PROBE_DST_COMMENT)
+    assert rule["chain"] == "prerouting"
+    assert rule["action"] == "mark-routing"
+    assert rule["new-routing-mark"] == "to_wan1"      # the table that fails over across every WAN
+    assert rule["passthrough"] == "no"
+    assert rule["dst-address-list"] == mikrotik_lb.PROBE_DST_LIST
+    listed = sorted(a["address"] for a in api.address_lists
+                    if a.get("list") == mikrotik_lb.PROBE_DST_LIST)
+    assert listed == ["1.1.1.1", "8.8.8.8"]
+    # every probe IP that has a /32 route is covered
+    probes = {r["dst-address"].split("/")[0] for r in api.routes
+              if (r.get("comment") or "").endswith("_PROBE")}
+    assert probes <= set(listed)
+
+
+def test_reapply_leaves_probe_dst_rule_alone():
+    api = FakeLBAPI()
+    mikrotik_lb.lb_apply(api, ["ether1", "ether2"])
+    api.commands = []
+    report = mikrotik_lb.lb_apply(api, ["ether1", "ether2"])
+    assert report["probe_dst_failover"] == "unchanged"
+    assert not [a for c, a in api.commands
+                if c.startswith("/ip/firewall/mangle/") and c != "/ip/firewall/mangle/print"]
+
+
+def test_reapply_moves_a_probe_dst_rule_sitting_before_the_guard():
+    """The state hand-applied on router 628 first: above the guard it would mark
+    unauth hotspot DNS out of the WAN and kill the portal."""
+    api = FakeLBAPI()
+    mikrotik_lb.lb_apply(api, ["ether1", "ether2"])
+    rule = next(r for r in api.mangle_rules if r.get("comment") == mikrotik_lb.PROBE_DST_COMMENT)
+    api.mangle_rules.remove(rule)
+    api.mangle_rules.insert(0, rule)
+
+    report = mikrotik_lb.lb_apply(api, ["ether1", "ether2"])
+    assert report["probe_dst_failover"] == "installed"
+    order = _mangle_order(api)
+    assert order.count(mikrotik_lb.PROBE_DST_COMMENT) == 1
+    assert order.index(mikrotik_lb.PROBE_DST_COMMENT) == order.index(mikrotik_lb.GUARD_COMMENT) + 1
+
+
+def test_rollback_removes_probe_dst_rule_and_list():
+    api = FakeLBAPI()
+    mikrotik_lb.lb_apply(api, ["ether1", "ether2"])
+    mikrotik_lb.lb_rollback(api)
+    assert mikrotik_lb.PROBE_DST_COMMENT not in _mangle_order(api)
+    assert not [a for a in api.address_lists if a.get("list") == mikrotik_lb.PROBE_DST_LIST]
