@@ -2488,6 +2488,9 @@ class PortalSettings(Base):
     # duration_asc   - shortest package first
     # duration_desc  - longest package first
     plan_sort_order = Column(String(20), nullable=False, default="default", server_default="default")
+    # Packages per row on phone-width screens (2 or 3). NULL = the portal's
+    # default responsive grid (2 on phones, 3 on tablets, 4 on desktop).
+    plans_per_row = Column(Integer, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
