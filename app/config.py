@@ -472,6 +472,16 @@ class Settings(BaseSettings):
     # Critical-only SMS destination for ops alerts. Empty = inbox alerts only.
     OPS_ALERT_SMS_PHONE: str = ""
 
+    # --- Direct settlement auto-fallback (app/services/direct_settlement_fallback.py)
+    # When M-Pesa keeps rejecting STK pushes into a direct-settling reseller's
+    # own bank/paybill/till (callback 2202, or 17 "System internal error"),
+    # switch that reseller to platform collection and tell them afterwards.
+    # Fires when, over the last WINDOW minutes of their direct transactions,
+    # merchant-side rejections >= MIN_REJECTIONS and exceed completed payments.
+    DIRECT_FALLBACK_ENABLED: bool = True
+    DIRECT_FALLBACK_WINDOW_MINUTES: int = 60
+    DIRECT_FALLBACK_MIN_REJECTIONS: int = 5
+
     # --- OVES platform health (app/services/oves_health/) -------------------
     # A 60 s collector that watches the OVES EKS clusters, code generation,
     # MongoDB, and the external services OVES and this app depend on. Off

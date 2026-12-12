@@ -243,6 +243,12 @@ async def _finalize_pending_mobile_money_transaction(
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def _schedule_direct_fallback_check(background_tasks, mpesa_txn) -> None:
+    from app.services.direct_settlement_fallback import schedule_check_after_callback
+
+    schedule_check_after_callback(background_tasks, mpesa_txn)
+
+
 @router.post("/api/mpesa/callback")
 async def mpesa_direct_callback(payload: dict, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
     """Handle standard M-Pesa STK Push callback"""
@@ -423,9 +429,14 @@ async def mpesa_direct_callback(payload: dict, background_tasks: BackgroundTasks
                     notes=f"M-Pesa STK Push. TX: {checkout_request_id}",
                 )
             await db.commit()
+            _schedule_direct_fallback_check(background_tasks, mpesa_txn)
             return {"ResultCode": 0, "ResultDesc": "Payment result recorded"}
 
         await db.commit()
+        # A direct-settlement push the reseller's account rejected: check, in
+        # its own session after this response, whether to move the reseller
+        # to platform collection (app/services/direct_settlement_fallback.py).
+        _schedule_direct_fallback_check(background_tasks, mpesa_txn)
         
         # Get customer via transaction
         customer_id = mpesa_txn.customer_id
