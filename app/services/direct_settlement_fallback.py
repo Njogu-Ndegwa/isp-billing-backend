@@ -327,7 +327,7 @@ async def check_direct_settlement_fallback(reseller_id: int,
                     recipient_phone=phone[:20],
                     body=body,
                     segments=segments,
-                    credits_charged=segments,
+                    credits_charged=0,  # platform-paid notice, never billed to the reseller
                     kind=SmsMessageKind.ADMIN_TO_RESELLER,
                     category=RESELLER_SMS_CATEGORY,
                     status=SmsMessageStatus.QUEUED,
