@@ -158,7 +158,15 @@ async def _customers(db, user_id: int, now: datetime) -> dict:
 
 
 async def _routers(db, user_id: int, now: datetime) -> dict:
-    from app.services.router_availability import derive_router_status
+    """Every router's status for the home screen.
+
+    ``working``: our management checks fail (the probe says offline) but the router
+    called us over the internet within SERVING_CONTACT_FRESH (a check-in or its
+    expiry reaper), so it is serving customers and only remote management is down.
+    It is not counted as offline, nor listed under ``down``. ``management_offline_since``
+    is the last time management reached it.
+    """
+    from app.services.router_availability import derive_router_status, recent_internet_contacts
 
     rows = (await db.execute(
         select(Router.id, Router.name, Router.identity, Router.last_status, Router.last_checked_at,
@@ -166,18 +174,26 @@ async def _routers(db, user_id: int, now: datetime) -> dict:
                Router.pppoe_ports, Router.dual_ports, Router.plain_ports, Router.lb_enabled, Router.lb_config)
         .where(Router.user_id == user_id).order_by(Router.id).limit(1000)
     )).all()
-    counts = {"online": 0, "offline": 0, "unknown": 0}
+    probed = {
+        row[0]: derive_router_status(SimpleNamespace(last_status=row[3], last_checked_at=row[4]), now=now)
+        for row in rows
+    }
+    offline_ids = [rid for rid, status in probed.items() if status == "offline"]
+    # one grouped read for all the offline routers, never one per router
+    contacts = await recent_internet_contacts(db, offline_ids, now=now) if offline_ids else {}
+    counts = {"online": 0, "offline": 0, "unknown": 0, "working": 0}
     down = []
     network = []
     for (rid, name, identity, last_status, last_checked_at, last_online_at, checks, successes,
          pppoe_ports, dual_ports, plain_ports, lb_enabled, lb_config) in rows:
-        status = derive_router_status(
-            SimpleNamespace(last_status=last_status, last_checked_at=last_checked_at), now=now)
+        status = probed[rid]
+        if status == "offline" and rid in contacts:
+            status = "working"
         counts[status] = counts.get(status, 0) + 1
         if status == "offline":
             down.append((last_online_at or datetime.min, rid, name, last_online_at))
         setup = port_setup(pppoe_ports, dual_ports, plain_ports, lb_enabled, lb_config)
-        network.append({
+        item = {
             "id": rid, "name": name, "identity": identity, "status": status,
             "last_online_at": _iso(last_online_at),
             "reachable_pct": round(successes * 100 / checks, 1) if checks else None,
@@ -185,9 +201,14 @@ async def _routers(db, user_id: int, now: datetime) -> dict:
             "live": _live(rid, now),
             "port_setup": setup,
             "ports": _ports(rid, now, setup) if status != "offline" else None,
-        })
+        }
+        if status == "working":
+            item["management_offline_since"] = _iso(last_online_at)
+            item["last_contact_at"] = _iso(contacts[rid])
+        network.append(item)
     down.sort(key=lambda item: item[0], reverse=True)  # the most recent outage first
-    network.sort(key=lambda r: (r["status"] != "offline", r["live"] is None, r["id"]))  # trouble first
+    # trouble first: down, then working without remote management, then the rest
+    network.sort(key=lambda r: (r["status"] != "offline", r["status"] != "working", r["live"] is None, r["id"]))
     return {
         "total": len(rows), **counts,
         "down": [{"id": rid, "name": name, "last_online_at": _iso(last_online_at)}
