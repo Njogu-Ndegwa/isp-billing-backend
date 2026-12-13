@@ -2120,6 +2120,11 @@ async def run_portal_settings_migrations():
             EXCEPTION WHEN duplicate_column THEN NULL;
             END $$
         """))
+        # Packages per row on phones (NULL = portal default grid).
+        await conn.execute(sa_text(
+            "ALTER TABLE portal_settings "
+            "ADD COLUMN IF NOT EXISTS plans_per_row INTEGER"
+        ))
     logger.info("Portal settings table ready")
 
 

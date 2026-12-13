@@ -98,6 +98,9 @@ def _portal_form_schema(schema: dict) -> None:
     }
 
 
+VALID_PLANS_PER_ROW = {2, 3}
+
+
 class PortalSettingsUpdate(BaseModel):
     model_config = ConfigDict(json_schema_extra=_portal_form_schema)
 
@@ -138,6 +141,7 @@ class PortalSettingsUpdate(BaseModel):
     count_online_time_only: Optional[bool] = Field(None, description="Hotspot plans count only the time the customer's device is on the network. Off = clock time.")
     online_time_plan_ids: Optional[List[int]] = Field(None, description="Plans the online-time setting applies to. Send null for all hotspot plans.")
     plan_sort_order: Optional[str] = None
+    plans_per_row: Optional[int] = Field(None, description="Packages per row on phones: 2 or 3. Leave empty for the default layout.")
 
     @field_validator("color_theme")
     @classmethod
@@ -172,6 +176,13 @@ class PortalSettingsUpdate(BaseModel):
     def validate_plan_sort_order(cls, v):
         if v is not None and v not in VALID_PLAN_SORT_ORDERS:
             raise ValueError(f"plan_sort_order must be one of: {', '.join(sorted(VALID_PLAN_SORT_ORDERS))}")
+        return v
+
+    @field_validator("plans_per_row")
+    @classmethod
+    def validate_plans_per_row(cls, v):
+        if v is not None and v not in VALID_PLANS_PER_ROW:
+            raise ValueError("plans_per_row must be 2 or 3")
         return v
 
 
@@ -220,6 +231,7 @@ def _settings_to_dict(s: PortalSettings) -> dict:
         "count_online_time_only": bool(s.count_online_time_only),
         "online_time_plan_ids": s.online_time_plan_ids,
         "plan_sort_order": s.plan_sort_order or DEFAULT_PLAN_SORT_ORDER,
+        "plans_per_row": s.plans_per_row,
         # Timestamps
         "created_at": s.created_at.isoformat() if s.created_at else None,
         "updated_at": s.updated_at.isoformat() if s.updated_at else None,
@@ -288,7 +300,7 @@ async def update_portal_settings(
         "show_social_links", "facebook_url", "whatsapp_group_url",
         "instagram_url", "show_announcement", "announcement_type",
         "announcement_text", "portal_language", "plans_section_title",
-        "featured_plan_ids", "show_plan_speed", "plan_sort_order",
+        "featured_plan_ids", "show_plan_speed", "plan_sort_order", "plans_per_row",
         "count_online_time_only",
     ]
 
@@ -310,6 +322,12 @@ async def update_portal_settings(
         if field in raw and field not in changed:
             setattr(settings, field, getattr(request, field))
             changed.append(field)
+
+    # Explicit null puts the portal back on its default responsive grid.
+    if ("plans_per_row" in request.model_fields_set and request.plans_per_row is None
+            and settings.plans_per_row is not None):
+        settings.plans_per_row = None
+        changed.append("plans_per_row")
 
     # Plans the online-time setting covers. null = all hotspot plans; a list
     # keeps only the reseller's own plans (an unknown id is dropped).
@@ -449,6 +467,7 @@ def _build_public_response(settings: Optional[PortalSettings], reseller: Optiona
             "featured_plan_ids": None,
             "show_plan_speed": True,
             "plan_sort_order": DEFAULT_PLAN_SORT_ORDER,
+            "plans_per_row": None,
             "count_online_time_only": False,
         }
 
@@ -478,5 +497,6 @@ def _build_public_response(settings: Optional[PortalSettings], reseller: Optiona
         "featured_plan_ids": settings.featured_plan_ids,
         "show_plan_speed": settings.show_plan_speed,
         "plan_sort_order": settings.plan_sort_order or DEFAULT_PLAN_SORT_ORDER,
+        "plans_per_row": settings.plans_per_row,
         "count_online_time_only": bool(settings.count_online_time_only),
     }
