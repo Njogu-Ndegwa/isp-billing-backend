@@ -2,7 +2,7 @@ from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from typing import Dict, Any, Iterable, Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import database
@@ -470,6 +470,61 @@ async def public_contact_times(
         .order_by(RouterPublicContact.contacted_at)
     )
     return list(rows.scalars().all())
+
+
+# A router our management checks call offline is still serving customers when
+# it called us over the internet this recently: the check-in applier (every
+# minute, every 10 min when idle) or the expiry reaper. Only its management
+# tunnel is down. Shorter than PUBLIC_CONTACT_SILENCE on purpose: this decides
+# a live status, so a site that really died must turn Down again soon.
+SERVING_CONTACT_FRESH = timedelta(minutes=30)
+
+
+def _memory_checkin_times(router_ids: Iterable[int]) -> Dict[int, datetime]:
+    """Last check-in per router this process saw (any channel). Memory only."""
+    out: Dict[int, datetime] = {}
+    try:
+        from app.services import checkin_delivery, router_checkin_actions
+
+        for rid in router_ids:
+            seen = []
+            stats = checkin_delivery._stats.get(rid)
+            if stats is not None and stats.last_checkin_at is not None:
+                seen.append(stats.last_checkin_at)
+            caps = router_checkin_actions._caps.get(rid)
+            if caps is not None and caps.seen_at is not None:
+                seen.append(caps.seen_at)
+            if seen:
+                out[rid] = max(seen)
+    except Exception:  # pragma: no cover - evidence only; never break a status read
+        pass
+    return out
+
+
+async def recent_internet_contacts(
+    db: AsyncSession, router_ids: Iterable[int], *, now: datetime,
+    fresh: timedelta = SERVING_CONTACT_FRESH,
+) -> Dict[int, datetime]:
+    """Routers that called us over the internet within ``fresh``: id -> last call.
+
+    One grouped read of router_public_contacts (indexed by router, time) for all
+    the routers at once, merged with the check-ins this process saw. A router
+    absent from the result has no such evidence.
+    """
+    ids = sorted({int(r) for r in router_ids if r is not None})
+    if not ids:
+        return {}
+    since = now - fresh
+    rows = (await db.execute(
+        select(RouterPublicContact.router_id, func.max(RouterPublicContact.contacted_at))
+        .where(RouterPublicContact.router_id.in_(ids), RouterPublicContact.contacted_at >= since)
+        .group_by(RouterPublicContact.router_id)
+    )).all()
+    out: Dict[int, datetime] = {int(rid): at for rid, at in rows if at is not None}
+    for rid, at in _memory_checkin_times(ids).items():
+        if at >= since and (rid not in out or at > out[rid]):
+            out[rid] = at
+    return out
 
 
 def downtime_seconds(outages: Iterable[Dict[str, Any]], start: datetime, end: datetime, now: datetime) -> int:

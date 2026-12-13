@@ -43,13 +43,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Header, Request
 from fastapi.responses import PlainTextResponse
 
+from app.db import database
 from app.db.database import db_pool_snapshot
+from app.db.models import RouterPublicContact
 from app.services import checkin_delivery as svc
 from app.services import router_checkin_actions as actions
 from app.services.usage_push_auth import verify_checkin_token
@@ -64,11 +66,21 @@ _read_gate = asyncio.Semaphore(MAX_CONCURRENT_CHECKIN_READS)
 
 _HEADERS = {"Cache-Control": "no-store"}
 
+# A check-in over public HTTPS proves the site is online even when its
+# management tunnel is not (router_availability.split_tunnel_outages, and the
+# home screen's "working, remote management offline"). Kept as a
+# RouterPublicContact, at most one row per router per PUBLIC_CONTACT_EVERY;
+# calls marked as coming through a tunnel listener are not public contacts.
+TUNNEL_CHANNEL = "tunnel"
+PUBLIC_CONTACT_EVERY = timedelta(minutes=10)
+_last_public_contact: dict[int, datetime] = {}
+
 
 def reset_state() -> None:
     """Test hook."""
     global _read_gate
     _read_gate = asyncio.Semaphore(MAX_CONCURRENT_CHECKIN_READS)
+    _last_public_contact.clear()
     svc.reset_state()
 
 
@@ -83,6 +95,41 @@ def _pool_under_pressure() -> bool:
 
 def _frame(body: str, background: Optional[BackgroundTasks] = None) -> PlainTextResponse:
     return PlainTextResponse(body, headers=_HEADERS, background=background)
+
+
+def _public_contact_due(router_id: int, channel: Optional[str], now: datetime) -> bool:
+    """True (and remembered) when this check-in should be kept as a public contact."""
+    if (channel or "").strip().lower() == TUNNEL_CHANNEL:
+        return False
+    previous = _last_public_contact.get(router_id)
+    if previous is not None and now - previous < PUBLIC_CONTACT_EVERY:
+        return False
+    _last_public_contact[router_id] = now
+    return True
+
+
+async def _record_public_contact(router_id: int, at: datetime) -> None:
+    """Background: one row in its own short session; skipped under pool pressure."""
+    try:
+        if _pool_under_pressure():
+            _last_public_contact.pop(router_id, None)  # the next check-in tries again
+            return
+        async with database.async_session() as db:
+            db.add(RouterPublicContact(router_id=router_id, contacted_at=at, source="checkin"))
+            await db.commit()
+    except Exception:  # evidence only: never break the channel
+        logger.exception("[CHECKIN] router %s: recording the public contact failed", router_id)
+
+
+def _with_contact(response: PlainTextResponse, router_id: int, channel: Optional[str],
+                  now: datetime) -> PlainTextResponse:
+    if _public_contact_due(router_id, channel, now):
+        background = response.background or BackgroundTasks()
+        if not isinstance(background, BackgroundTasks):  # pragma: no cover - only BackgroundTasks are set here
+            return response
+        background.add_task(_record_public_contact, router_id, now)
+        response.background = background
+    return response
 
 
 async def _hand_off(attempt_ids: list[int]) -> None:
@@ -135,6 +182,7 @@ def _plain(status: int, text: str) -> PlainTextResponse:
 async def router_checkin(
     request: Request,
     authorization: Optional[str] = Header(default=None),
+    x_bitwave_push_channel: Optional[str] = Header(default=None),
 ):
     raw = await request.body()
     try:
@@ -166,16 +214,17 @@ async def router_checkin(
             # Valid token for an identity with no router: same 401, no enumeration.
             return _plain(401, "unauthorized")
         now = datetime.utcnow()
+        channel = x_bitwave_push_channel
         if report.ack_only:
             await _action_lines(router_ref.id, report, now, send=False)
-            return _frame(svc.idle_frame(svc.NORMAL_POLL_SECONDS))
+            return _with_contact(_frame(svc.idle_frame(svc.NORMAL_POLL_SECONDS)), router_ref.id, channel, now)
         if not svc.checkin_router_enrolled(router_ref.id):
             extra = await _action_lines(router_ref.id, report, now)
             actions.note_next_poll(router_ref.id, svc.NORMAL_POLL_SECONDS if extra else svc.IDLE_POLL_SECONDS)
             if extra:
-                return _frame(svc.render_frame(svc._seq(), [], svc.NORMAL_POLL_SECONDS,
-                                               action_lines=extra))
-            return _frame(svc.idle_frame())
+                return _with_contact(_frame(svc.render_frame(svc._seq(), [], svc.NORMAL_POLL_SECONDS,
+                                                             action_lines=extra)), router_ref.id, channel, now)
+            return _with_contact(_frame(svc.idle_frame()), router_ref.id, channel, now)
         state = await svc.load_checkin_state(router_ref.id, now)
         extra = await _action_lines(router_ref.id, report, now)
 
@@ -198,8 +247,8 @@ async def router_checkin(
         background = background or BackgroundTasks()
         background.add_task(_hand_off, [p.attempt_id for p in handoffs])
     actions.note_next_poll(router_ref.id, decision.next_s)
-    return _frame(
+    return _with_contact(_frame(
         svc.render_frame(svc._seq(), decision.lines, decision.next_s, decision.queue_lines,
                          add_kind=decision.add_kind, action_lines=extra),
         background,
-    )
+    ), router_ref.id, channel, now)
