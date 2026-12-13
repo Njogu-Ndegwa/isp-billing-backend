@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from typing import Optional
 import logging
+import re
 
 import httpx
 from fastapi import HTTPException
@@ -77,11 +78,61 @@ async def _send_with_connect_retry(method: str, url: str, **kwargs) -> httpx.Res
 def _is_invalid_token_response(response: httpx.Response) -> bool:
     return response.status_code in (401, 404) and "Invalid Access Token" in (response.text or "")
 
+def normalize_mpesa_msisdn(raw: Optional[str]) -> Optional[str]:
+    """``2547XXXXXXXX`` / ``2541XXXXXXXX`` as Daraja wants it, else ``raw`` unchanged.
+
+    Daraja answers a local ``07..``/``01..`` number with 400.002.02 "Invalid
+    PhoneNumber" and no prompt is sent. Accepts 07.., 7.., +2547.., 2547..,
+    "+2540712..." and spaces or dashes. Anything that cannot be a Kenyan
+    mobile number is passed through so Safaricom's own error still names it.
+    """
+    if raw is None:
+        return None
+    digits = re.sub(r"[\s\-()]", "", raw).lstrip("+")
+    if not digits.isdigit():
+        return raw
+    if digits.startswith("2540"):
+        digits = "254" + digits[4:]
+    elif digits.startswith("0"):
+        digits = "254" + digits[1:]
+    elif len(digits) == 9:
+        digits = "254" + digits
+    return digits if re.fullmatch(r"254[17]\d{8}", digits) else raw
+
+
 # --- Direct M-Pesa logic (for legacy/backup use) ---
 class StkPushResponse:
     def __init__(self, checkout_request_id: str, merchant_request_id: str):
         self.checkout_request_id = checkout_request_id
         self.merchant_request_id = merchant_request_id
+
+
+def stk_push_ids(stk_response) -> tuple[Optional[str], Optional[str]]:
+    """(checkout_request_id, merchant_request_id) from any STK initiator result.
+
+    ``initiate_stk_push`` returns a ``StkPushResponse``; older code paths and
+    the GraphQL microservice returned dicts (camelCase or snake_case keys).
+    """
+    if stk_response is None:
+        return None, None
+    if isinstance(stk_response, dict):
+        return (
+            stk_response.get("checkoutRequestId") or stk_response.get("checkout_request_id"),
+            stk_response.get("merchantRequestId") or stk_response.get("merchant_request_id"),
+        )
+    return (
+        getattr(stk_response, "checkout_request_id", None),
+        getattr(stk_response, "merchant_request_id", None),
+    )
+
+
+def stk_error_reason(exc: BaseException) -> str:
+    """A short, human reason for a failed STK initiation (no raw JSON)."""
+    reason = getattr(exc, "reason", None)
+    if reason:
+        return reason
+    detail = getattr(exc, "detail", None)
+    return str(detail if detail else exc)
 
 
 class StkPushRejected(HTTPException):
@@ -93,9 +144,11 @@ class StkPushRejected(HTTPException):
     (502-504: the prompt may or may not have gone out).
     """
 
-    def __init__(self, safaricom_status: int, detail: str):
+    def __init__(self, safaricom_status: int, detail: str, reason: Optional[str] = None):
         super().__init__(status_code=500, detail=detail)
         self.safaricom_status = safaricom_status
+        # Safaricom's own errorMessage, e.g. "Bad Request - Invalid PhoneNumber".
+        self.reason = reason
 
     @property
     def is_definite_rejection(self) -> bool:
@@ -180,6 +233,7 @@ async def initiate_stk_push_direct(
             f"{active_shortcode}{active_passkey}{timestamp}".encode()
         ).decode()
         
+        phone_number = normalize_mpesa_msisdn(phone_number)
         payload = {
             "BusinessShortCode": active_shortcode,
             "Password": password,
@@ -232,7 +286,18 @@ async def initiate_stk_push_direct(
     except httpx.HTTPStatusError as e:
         error_msg = f"M-Pesa API returned {e.response.status_code}: {e.response.text}"
         logger.error(f"STK Push initiation failed: {error_msg}")
-        raise StkPushRejected(e.response.status_code, f"STK Push initiation failed: {error_msg}")
+        reason = None
+        try:
+            body = e.response.json()
+            if isinstance(body, dict):
+                reason = body.get("errorMessage") or body.get("ResponseDescription")
+        except Exception:
+            pass
+        raise StkPushRejected(
+            e.response.status_code,
+            f"STK Push initiation failed: {error_msg}",
+            reason=f"M-Pesa rejected the request: {reason}" if reason else None,
+        )
     except HTTPException:
         raise
     except Exception as e:

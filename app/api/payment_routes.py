@@ -652,7 +652,7 @@ async def initiate_mpesa_payment_api(
     current_user = await get_current_user(token, db)
     enforce_active_subscription(current_user)
     try:
-        from app.services.mpesa import initiate_stk_push
+        from app.services.mpesa import initiate_stk_push, stk_error_reason, stk_push_ids
         from app.services.mpesa_transactions import save_mpesa_transaction, link_transaction_to_customer
         from app.services.payment_gateway import resolve_collection_payment_method, initiate_customer_payment
         
@@ -798,32 +798,40 @@ async def initiate_mpesa_payment_api(
             except Exception as record_err:
                 logger.error(f"Failed to record STK push failure: {str(record_err)}")
             logger.error(f"STK Push failed for customer {request.customer_id}: {str(stk_error)}")
-            raise HTTPException(status_code=500, detail=f"Failed to initiate payment: {str(stk_error)}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to initiate payment: {stk_error_reason(stk_error)}",
+            )
         
         if not stk_response:
             raise HTTPException(status_code=400, detail="Failed to initiate mobile money payment. Please try again.")
         
+        # initiate_stk_push returns a StkPushResponse object, not a dict.
+        # Treating it as a dict raised "'StkPushResponse' object has no
+        # attribute 'get'" AFTER Safaricom had sent the prompt, so the
+        # transaction was never saved and its callback was dropped (#128/#129).
+        checkout_request_id, merchant_request_id = stk_push_ids(stk_response)
         transaction = await save_mpesa_transaction(
             db=db,
-            checkout_request_id=stk_response.get("checkoutRequestId") or stk_response.get("checkout_request_id"),
+            checkout_request_id=checkout_request_id,
             phone_number=request.phone,
             amount=request.amount,
             reference=reference,
-            merchant_request_id=stk_response.get("merchantRequestId") or stk_response.get("merchant_request_id"),
+            merchant_request_id=merchant_request_id,
             plan_id=purchased_plan_id,
         )
         
         await link_transaction_to_customer(
             db=db,
-            checkout_request_id=stk_response.get("checkoutRequestId") or stk_response.get("checkout_request_id"),
+            checkout_request_id=checkout_request_id,
             customer_id=request.customer_id
         )
         
-        logger.info(f"STK Push initiated for customer {request.customer_id}, checkout_request_id: {stk_response.get('checkoutRequestId')}")
+        logger.info(f"STK Push initiated for customer {request.customer_id}, checkout_request_id: {checkout_request_id}")
         
         return {
             "message": "Mobile money payment initiated successfully. Please check your phone to complete payment.",
-            "checkout_request_id": stk_response.get("checkoutRequestId") or stk_response.get("checkout_request_id"),
+            "checkout_request_id": checkout_request_id,
             "customer_id": request.customer_id,
             "status": "PENDING"
         }
