@@ -2753,6 +2753,23 @@ class CustomerExpirySmsSettings(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class PppoeSetupWindowSettings(Base):
+    """A reseller's "activate new PPPoE customers on creation" setting.
+
+    When ``enabled``, a PPPoE customer registered from the dashboard starts
+    ACTIVE for ``minutes`` at no cost (installation / maintenance window), so
+    the installer can test the line before the customer pays. No payment row is
+    written, so it never counts as revenue. When the window ends the normal
+    expiry cleanup disconnects the customer unless they have paid by then.
+    """
+    __tablename__ = "pppoe_setup_window_settings"
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    minutes = Column(Integer, nullable=False, default=60, server_default="60")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class SmsCreditTransaction(Base):
     __tablename__ = "sms_credit_transactions"
     id = Column(Integer, primary_key=True, autoincrement=True)

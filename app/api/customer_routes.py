@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete, update, text, and_, or_, func
 from sqlalchemy.orm import selectinload
@@ -36,6 +36,7 @@ from app.services.hotspot_provisioning import (
     schedule_provisioning_attempt,
 )
 from app.services.account_numbers import generate_account_number
+from app.services import pppoe_setup_window
 from app.services.customer_grace import (
     MAX_GRACE_MINUTES,
     effective_expiry,
@@ -340,7 +341,8 @@ class UpdateLocationRequest(BaseModel):
 async def register_customer_api(
     request: CustomerRegisterRequest,
     db: AsyncSession = Depends(get_db),
-    token: str = Depends(verify_token)
+    token: str = Depends(verify_token),
+    background_tasks: BackgroundTasks = None,
 ):
     """Register a new customer"""
     try:
@@ -403,6 +405,17 @@ async def register_customer_api(
 
         account_number = await generate_account_number(db)
 
+        # Reseller opt-in: a new PPPoE customer starts online for a free setup
+        # window (installation/maintenance), then the normal expiry cleanup
+        # cuts them off unless they have paid. No payment row: never revenue.
+        setup_minutes = 0
+        if plan.connection_type == ConnectionType.PPPOE and pppoe_username:
+            setup_minutes = await pppoe_setup_window.window_minutes(db, user.id)
+        setup_expiry = (
+            pppoe_setup_window.window_expiry(datetime.utcnow(), setup_minutes)
+            if setup_minutes else None
+        )
+
         # Create customer
         customer = Customer(
             name=request.name,
@@ -412,7 +425,8 @@ async def register_customer_api(
             pppoe_password=pppoe_password,
             static_ip=static_ip,
             static_mac=static_mac,
-            status=CustomerStatus.INACTIVE,
+            status=CustomerStatus.ACTIVE if setup_expiry else CustomerStatus.INACTIVE,
+            expiry=setup_expiry,
             plan_id=request.plan_id,
             user_id=user.id,
             router_id=request.router_id,
@@ -437,6 +451,26 @@ async def register_customer_api(
             f"Customer registered on plan {plan.name}, router {router_obj.name}",
             actor=user, user_id=user.id, router_id=customer.router_id,
         )
+
+        if setup_expiry:
+            await record_customer_event(
+                customer.id, "pppoe_setup_window",
+                f"Free setup window: online for {setup_minutes} min until "
+                f"{setup_expiry.strftime('%Y-%m-%d %H:%M')} UTC, no payment recorded",
+                actor=user, user_id=user.id, router_id=customer.router_id,
+            )
+            # The payload builder reads customer.plan: load it eagerly (no
+            # async lazy load). Router I/O runs after the response, no session held.
+            loaded = (await db.execute(
+                select(Customer).options(selectinload(Customer.plan))
+                .where(Customer.id == customer.id)
+                .execution_options(populate_existing=True)
+            )).scalar_one()
+            payload = build_pppoe_payload(loaded, router_obj)
+            if background_tasks is not None:
+                background_tasks.add_task(call_pppoe_provision, payload)
+            else:  # called directly (not through FastAPI)
+                asyncio.ensure_future(call_pppoe_provision(payload))
 
         if customer.pppoe_username:
             # Opt-in login-details SMS; checks the reseller's settings itself
