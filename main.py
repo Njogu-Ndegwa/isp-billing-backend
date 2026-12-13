@@ -1423,6 +1423,37 @@ async def run_b2b_migrations():
             "ADD COLUMN IF NOT EXISTS triggered_by VARCHAR(20) NULL"
         ))
 
+    # Reversed payouts (2026-12-05): the receiving paybill/till can reverse a
+    # completed payout and Safaricom sends no callback. The admin statement
+    # upload (app/services/b2b_reversals.py) records it here and re-owes the
+    # amount. ADD VALUE must commit before anything binds 'reversed', so it
+    # gets its own transaction ahead of the columns/indexes.
+    async with async_engine.begin() as conn:
+        await conn.execute(sa_text(
+            "ALTER TYPE b2btransactionstatus ADD VALUE IF NOT EXISTS 'reversed'"
+        ))
+    async with async_engine.begin() as conn:
+        for ddl in (
+            "ALTER TABLE b2b_transactions ADD COLUMN IF NOT EXISTS reversal_receipt VARCHAR(255) NULL",
+            "ALTER TABLE b2b_transactions ADD COLUMN IF NOT EXISTS reversal_amount FLOAT NULL",
+            "ALTER TABLE b2b_transactions ADD COLUMN IF NOT EXISTS reversed_at TIMESTAMP NULL",
+            "ALTER TABLE b2b_transactions ADD COLUMN IF NOT EXISTS reversal_payout_id INTEGER NULL "
+            "REFERENCES reseller_payouts(id)",
+            "ALTER TABLE b2b_transactions ADD COLUMN IF NOT EXISTS reversal_charge_id INTEGER NULL "
+            "REFERENCES reseller_transaction_charges(id)",
+        ):
+            await conn.execute(sa_text(ddl))
+        await conn.execute(sa_text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_b2b_transactions_reversal_receipt "
+            "ON b2b_transactions(reversal_receipt) WHERE reversal_receipt IS NOT NULL"
+        ))
+        await conn.execute(sa_text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_reseller_payouts_reversal_reference "
+            "ON reseller_payouts(reference) "
+            "WHERE payment_method = 'mpesa_b2b_reversal' AND reference IS NOT NULL"
+        ))
+    logger.info("Migration: b2b payout reversal columns + indexes ready")
+
     # Per-reseller payout schedule: 'daily' (default), 'weekly', 'monthly',
     # 'custom' (every payout_interval_days days), or 'manual' (never
     # auto-paid; reseller withdraws from the Account Statement page). Read by

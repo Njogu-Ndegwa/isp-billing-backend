@@ -7,7 +7,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -311,6 +311,9 @@ def _serialize_withdrawal_txn(txn: B2BTransaction) -> dict:
         "transaction_id": txn.transaction_id,
         "created_at": txn.created_at.isoformat() if txn.created_at else None,
         "completed_at": txn.completed_at.isoformat() if txn.completed_at else None,
+        "reversal_receipt": getattr(txn, "reversal_receipt", None),
+        "reversal_amount": getattr(txn, "reversal_amount", None),
+        "reversed_at": txn.reversed_at.isoformat() if getattr(txn, "reversed_at", None) else None,
     }
 
 
@@ -694,7 +697,7 @@ def _serialize_b2b_txn(txn: B2BTransaction) -> dict:
 async def list_b2b_transactions(
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
-    status: Optional[str] = Query(None, description="Filter by status: pending, completed, failed, timeout"),
+    status: Optional[str] = Query(None, description="Filter by status: pending, completed, failed, timeout, reversed"),
     reseller_id: Optional[int] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -858,6 +861,76 @@ async def resolve_b2b_transaction(
         txn.id, outcome, admin.id, txn.reseller_id,
     )
     return {"transaction": _serialize_b2b_txn(txn)}
+
+
+# ---------------------------------------------------------------------------
+# Admin: reversed-payout detection from the M-Pesa org statement
+# ---------------------------------------------------------------------------
+
+# The portal's statement export for a month of payouts is well under 1 MB.
+MAX_STATEMENT_BYTES = 5 * 1024 * 1024
+
+
+@router.post("/api/admin/b2b-transactions/reversals/statement")
+async def upload_b2b_reversal_statement(
+    file: UploadFile = File(...),
+    apply: bool = Form(False),
+    db: AsyncSession = Depends(get_db),
+    token: str = Depends(verify_token),
+):
+    """Find reseller payouts the receiving paybill/till reversed.
+
+    Upload the M-Pesa org-portal statement export for shortcode 4159825
+    (.xls as downloaded, or a CSV with the same columns). Safaricom sends no
+    callback for a reversal and its status API keeps reporting the original
+    payout as Completed, so this statement is the only signal.
+
+    ``apply=false`` (default) is a dry run: it lists every reversal on the
+    statement and what would happen. ``apply=true`` marks matched payouts
+    ``reversed`` and re-owes the amount (payout + the fee we charged), so it
+    rides the reseller's NEXT normal payout. Nothing is sent from here.
+    Re-uploading the same statement is a no-op for anything already applied.
+    """
+    from app.services.b2b_reversals import (
+        BLOCKING_OUTCOMES,
+        OUTCOME_APPLIED,
+        OUTCOME_MATCHED,
+        StatementParseError,
+        notify_admins_of_reversals,
+        parse_statement,
+        process_reversals,
+    )
+
+    admin = await _require_admin(token, db)
+    content = await file.read(MAX_STATEMENT_BYTES + 1)
+    if len(content) > MAX_STATEMENT_BYTES:
+        raise HTTPException(status_code=413, detail="Statement file is too large (max 5 MB)")
+    try:
+        reversals = parse_statement(content, file.filename or "")
+    except StatementParseError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Pure DB work, no network I/O: one short transaction for the whole file.
+    matches = await process_reversals(db, reversals, apply=apply, admin_id=admin.id)
+    await db.commit()
+
+    applied = [m for m in matches if m.outcome == OUTCOME_APPLIED]
+    if applied:
+        # Own short session, after the ledger transaction has committed.
+        await notify_admins_of_reversals(applied)
+
+    counts: dict[str, int] = {}
+    for m in matches:
+        counts[m.outcome] = counts.get(m.outcome, 0) + 1
+    return {
+        "applied": apply,
+        "reversals_found": len(reversals),
+        "counts": counts,
+        "to_apply": sum(1 for m in matches if m.outcome == OUTCOME_MATCHED),
+        "needs_review": sum(1 for m in matches if m.outcome in BLOCKING_OUTCOMES),
+        "requeued_total": round(sum(m.requeued_amount or 0 for m in applied), 2),
+        "results": [m.as_dict() for m in matches],
+    }
 
 
 @router.get("/api/admin/resellers/{reseller_id}/b2b-transactions")
